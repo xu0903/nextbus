@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f2efe8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="下一班">
+<title>下一班</title>
+<link rel="icon" href="icons/128.png">
+<link rel="apple-touch-icon" href="icons/180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600&family=Noto+Serif+TC:wght@600;700&family=Playfair+Display:wght@700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="masthead">
+    <div class="series">
+      <span class="label">Next departure</span>
+      <h1>下一班</h1>
+    </div>
+    <div class="issue">
+      <b id="clock">--:--</b>
+      <small id="today"></small>
+    </div>
+  </div>
+  <nav class="tools">
+    <span id="synced" class="synced"></span>
+    <button id="btnRefresh" type="button" title="重新整理（R）">重新整理</button>
+    <button id="btnEdit" type="button">編輯</button>
+    <button id="btnSettings" type="button">設定</button>
+  </nav>
+  <div id="tabbar" class="tabbar" role="tablist"></div>
+  <div id="tabTools" class="tab-tools"></div>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+
+<main>
+  <ol id="list" class="board"></ol>
+  <details id="more" hidden>
+    <summary><span class="label">收合的項目</span> <span id="moreCount"></span></summary>
+    <ol id="listMore" class="board"></ol>
+  </details>
+  <div id="empty" class="empty" hidden>
+    <p>還沒有加入任何路線或車站。</p>
+    <button type="button" class="primary" data-act="add">新增第一個</button>
+  </div>
+  <button id="btnAdd" type="button" class="add-row" data-act="add">＋ 新增路線或車站</button>
+</main>
+
+<footer>資料來源：交通部 TDX 運輸資料流通服務平臺。公車約每 20–60 秒更新；台中捷運、高鐵只有表定資料。</footer>
+
+<!-- 新增 -->
+<dialog id="dlgAdd">
+  <form method="dialog" class="sheet" id="addForm">
+    <div class="sheet-head">
+      <span class="label">Add</span>
+      <h2>新增項目</h2>
+    </div>
+    <div class="tabs" role="tablist">
+      <button type="button" data-kind="bus" class="on">公車</button>
+      <button type="button" data-kind="metro">捷運</button>
+      <button type="button" data-kind="tra">台鐵</button>
+      <button type="button" data-kind="thsr">高鐵</button>
+      <button type="button" data-kind="bike">YouBike</button>
+    </div>
+
+    <section data-pane="bus">
+      <label class="field"><span class="label">地區</span>
+        <select id="busArea"></select>
+      </label>
+      <div class="field"><span class="label">路線</span>
+        <div class="row">
+          <input id="busRoute" autocomplete="off" placeholder="例如 103、2088A、紅3">
+          <button type="button" id="busQuery">查詢</button>
+        </div>
+        <div id="busChips" class="chips"></div>
+      </div>
+      <label class="field" hidden><span class="label">方向</span>
+        <select id="busDir"></select>
+      </label>
+      <label class="check" hidden><input type="checkbox" id="busOnlySub"> 只顯示 <b id="busOnlySubName"></b> 的班次（不混入同路線其他副線）</label>
+      <div class="field" hidden><span class="label">上車站牌</span>
+        <input id="busStopFilter" placeholder="輸入站名篩選，例如 海大、祥豐">
+        <select id="busStop" size="7"></select>
+      </div>
+    </section>
+
+    <section data-pane="metro" hidden>
+      <label class="field"><span class="label">系統</span>
+        <select id="metroSys"></select>
+      </label>
+      <div class="field"><span class="label">車站</span>
+        <input id="metroFilter" placeholder="輸入站名或代號，例如 台北車站、BL12">
+        <select id="metroStation" size="7"></select>
+      </div>
+      <label class="field" hidden><span class="label">方向</span>
+        <select id="metroDir"></select>
+      </label>
+      <p id="metroNote" class="note" hidden>台中捷運在 TDX 沒有即時到站資料，這裡顯示表定班距（例如「每 6 分」）。</p>
+    </section>
+
+    <section data-pane="tra" hidden>
+      <div class="field"><span class="label">車站</span>
+        <input id="traFilter" placeholder="輸入站名，例如 基隆、臺中、七堵">
+        <select id="traStation" size="7"></select>
+      </div>
+      <label class="field" hidden><span class="label">方向</span>
+        <select id="traDir"></select>
+      </label>
+      <p class="note">顯示今天的時刻表，加上即時誤點（列車快到站時才會有誤點資料）。</p>
+    </section>
+
+    <section data-pane="thsr" hidden>
+      <div class="field"><span class="label">車站</span>
+        <select id="thsrStation" size="7"></select>
+      </div>
+      <label class="field"><span class="label">方向</span>
+        <select id="thsrDir">
+          <option value="0">南下（往左營）</option>
+          <option value="1">北上（往南港）</option>
+        </select>
+      </label>
+      <p class="note">高鐵在 TDX 只有時刻表，沒有即時誤點。</p>
+    </section>
+
+    <section data-pane="bike" hidden>
+      <label class="field"><span class="label">縣市</span>
+        <select id="bikeCity"></select>
+      </label>
+      <div class="field"><span class="label">站點</span>
+        <input id="bikeFilter" placeholder="輸入站名，例如 捷運、火車站">
+        <select id="bikeStation" size="7"></select>
+      </div>
+      <p class="note">TDX 目前沒有基隆市的 YouBike 資料。</p>
+    </section>
+
+    <label class="field"><span class="label">暱稱（選填）</span>
+      <input id="addNick" maxlength="20" placeholder="例如 回宿舍、去台北">
+    </label>
+    <p id="addMsg" class="msg" role="status"></p>
+    <div class="actions">
+      <button value="cancel" formnovalidate>取消</button>
+      <button type="button" id="addOk" class="primary" disabled>加入</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 設定 -->
+<dialog id="dlgSettings">
+  <form method="dialog" class="sheet" id="setForm">
+    <div class="sheet-head">
+      <span class="label">Settings</span>
+      <h2>設定</h2>
+    </div>
+    <p class="note">到 <a href="https://tdx.transportdata.tw/register" target="_blank" rel="noopener">TDX 註冊會員</a>（免費），登入後在「會員中心 → 資料服務 → API 金鑰」可以看到 Client Id 和 Client Secret。金鑰只存在這台電腦的瀏覽器裡。</p>
+    <label class="field"><span class="label">Client Id</span>
+      <input id="cfgId" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="field"><span class="label">Client Secret</span>
+      <input id="cfgSecret" type="password" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="field"><span class="label">自動更新間隔</span>
+      <select id="cfgRefresh">
+        <option value="20">每 20 秒</option>
+        <option value="30">每 30 秒</option>
+        <option value="60">每 60 秒</option>
+        <option value="0">不要自動更新</option>
+      </select>
+    </label>
+    <p id="setMsg" class="msg" role="status"></p>
+    <div class="actions">
+      <button type="button" id="cfgTest">測試金鑰</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>取消</button>
+      <button type="button" id="cfgSave" class="primary">儲存</button>
+    </div>
+    <details class="backup">
+      <summary>iPhone 主畫面小工具</summary>
+      <p class="note">1. 到 App Store 安裝免費的 <b>Scriptable</b>。2. 按下面的按鈕複製程式碼，在 Scriptable 按右上 ＋，貼上，把名稱改成「下一班」。3. 按 ▶︎ 執行，設定金鑰、匯入清單（先用下面的「備份」複製）。4. 主畫面長按 → 加入小工具 → Scriptable，編輯小工具，Script 選「下一班」，Parameter 填分頁名稱（例如 台中）。</p>
+      <div class="actions"><button type="button" id="cfgWidget">複製小工具程式碼</button></div>
+    </details>
+    <details class="backup">
+      <summary>備份／搬到另一台裝置</summary>
+      <p class="note">複製下面的文字，貼到另一台裝置的同一個欄位，再按「匯入」。內容包含你的清單（不含金鑰）。</p>
+      <textarea id="cfgBackup" rows="4" spellcheck="false"></textarea>
+      <div class="actions"><button type="button" id="cfgCopy">複製</button><button type="button" id="cfgImport">匯入</button></div>
+    </details>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

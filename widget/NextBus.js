@@ -1,0 +1,362 @@
+// Variables used by Scriptable.
+// These must be at the very top of the file. Do not edit.
+// icon-color: deep-gray; icon-glyph: bus;
+
+/*
+ * 下一班 — iPhone 主畫面小工具（Scriptable）
+ *
+ * 第一次在 Scriptable 裡按 ▶︎ 執行：設定 TDX 金鑰、匯入清單。
+ * 小工具的「Parameter」填分頁名稱（例如 台中），沒填就顯示第一個分頁。
+ * 資料：交通部 TDX。金鑰只存在這支手機的 Keychain。
+ */
+
+const WEB_URL = 'https://xu0903.github.io/nextbus/';   // 點小工具會打開網頁版（沒架好也沒關係）
+const API = 'https://tdx.transportdata.tw/api/basic';
+const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
+const K = { id: 'nextbus.clientId', secret: 'nextbus.clientSecret', token: 'nextbus.token', list: 'nextbus.list' };
+
+const BUS_STATUS = { 1: '尚未發車', 2: '交管不停靠', 3: '末班已過', 4: '今日未營運' };
+const WEEK = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const AREA = { InterCity: '客運', 'City/Keelung': '基隆', 'City/Taipei': '台北', 'City/NewTaipei': '新北', 'City/Taoyuan': '桃園', 'City/Taichung': '台中', 'City/Tainan': '台南', 'City/Kaohsiung': '高雄' };
+const METRO_SHORT = { TRTC: '北捷', NTMC: '新北', TYMC: '機捷', TMRT: '中捷', KRTC: '高捷', KLRT: '輕軌', NTDLRT: '淡海', NTALRT: '安坑' };
+const LINE_COLOR = { 'TRTC.BL': '#0070bd', 'TRTC.BR': '#c48c31', 'TRTC.R': '#e3002c', 'TRTC.G': '#008659', 'TRTC.O': '#f8b61c', 'TRTC.Y': '#ffdb00',
+  'NTMC.Y': '#ffdb00', 'TYMC.A': '#8246af', 'TMRT.G': '#8cc540', 'KRTC.R': '#e2211c', 'KRTC.O': '#faa73f', 'KLRT.C': '#7cbd52', 'NTDLRT.V': '#e4002b', 'NTALRT.K': '#c5a46a' };
+
+// 雜誌風配色（深色模式自動切換）
+const C = {
+  bg: Color.dynamic(new Color('#f2efe8'), new Color('#1c211f')),
+  text: Color.dynamic(new Color('#1c211f'), new Color('#f2efe8')),
+  muted: Color.dynamic(new Color('#6f7166'), new Color('#a4a69a')),
+  line: Color.dynamic(new Color('#1c211f', 0.14), new Color('#f2efe8', 0.16)),
+  accent: new Color('#e5652a'),
+};
+
+const pad = n => String(n).padStart(2, '0');
+const hhmm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const ymd = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+/* ── 儲存 ─────────────────────────── */
+const kc = {
+  get(k, d) { try { return Keychain.contains(k) ? JSON.parse(Keychain.get(k)) : d; } catch (e) { return d; } },
+  set(k, v) { Keychain.set(k, JSON.stringify(v)); },
+};
+const fm = FileManager.local();
+const cacheDir = fm.joinPath(fm.cacheDirectory(), 'nextbus');
+if (!fm.fileExists(cacheDir)) fm.createDirectory(cacheDir, true);
+async function cached(key, days, fn) {
+  const p = fm.joinPath(cacheDir, key.replace(/[^\w.-]/g, '_') + '.json');
+  if (fm.fileExists(p)) {
+    try { const c = JSON.parse(fm.readString(p)); if (c.exp > Date.now()) return c.v; } catch (e) { }
+  }
+  const v = await fn();
+  fm.writeString(p, JSON.stringify({ exp: Date.now() + days * 864e5, v }));
+  return v;
+}
+
+/* ── TDX ─────────────────────────── */
+async function getToken(force) {
+  const id = kc.get(K.id, ''), secret = kc.get(K.secret, '');
+  if (!id || !secret) return null;
+  const t = kc.get(K.token, null);
+  if (!force && t && t.id === id && t.exp > Date.now() + 60e3) return t.access;
+  const r = new Request(TOKEN_URL);
+  r.method = 'POST';
+  r.headers = { 'content-type': 'application/x-www-form-urlencoded' };
+  r.body = `grant_type=client_credentials&client_id=${encodeURIComponent(id)}&client_secret=${encodeURIComponent(secret)}`;
+  const j = await r.loadJSON();
+  if (!j.access_token) throw new Error('TDX 金鑰不正確');
+  kc.set(K.token, { id, access: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 });
+  return j.access_token;
+}
+async function api(path, params = {}) {
+  const q = Object.entries({ ...params, $format: 'JSON' }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await getToken(attempt > 0);
+    const r = new Request(`${API}/${path}?${q}`);
+    if (token) r.headers = { authorization: 'Bearer ' + token };
+    const j = await r.loadJSON();
+    const st = r.response && r.response.statusCode;
+    if (st === 401 && token && attempt === 0) continue;
+    if (st === 429) throw new Error('查詢次數用完');
+    if (st && st >= 400) throw new Error(`TDX 錯誤 ${st}`);
+    return j;
+  }
+}
+
+/* ── 時間 ─────────────────────────── */
+function timeToday(t, base) {
+  const [h, m] = t.split(':').map(Number);
+  const d = new Date(base); d.setHours(h < 3 ? h + 24 : h, m, 0, 0);
+  return d;
+}
+function serviceDate() { const d = new Date(); if (d.getHours() < 3) d.setDate(d.getDate() - 1); d.setHours(12, 0, 0, 0); return d; }
+const servesServiceDay = days => !!(days || {})[WEEK[serviceDate().getDay()]];
+
+/* ── 各種資料 → { at: Date, word, sub, live } ───── */
+async function busResults(list) {
+  const { area, route } = list[0];
+  const rows = await api(`v2/Bus/EstimatedTimeOfArrival/${area}/${encodeURIComponent(route)}`, {
+    $filter: [...new Set(list.map(i => i.stopUID))].map(u => `StopUID eq '${u}'`).join(' or '),
+    $select: 'StopUID,Direction,RouteName,SubRouteName,EstimateTime,StopStatus,NextBusTime,DataTime',
+  });
+  const now = Date.now(), out = {};
+  for (const it of list) {
+    let m = rows.filter(r => r.StopUID === it.stopUID && r.RouteName && r.RouteName.Zh_tw === route && (!it.only || (r.SubRouteName && r.SubRouteName.Zh_tw === it.only)));
+    const same = m.filter(r => r.Direction === it.dir); if (same.length) m = same;
+    const arr = m.filter(r => r.EstimateTime != null && (r.StopStatus === 0 || r.StopStatus == null)).map(r => {
+      const dt = Date.parse(r.DataTime); const base = isNaN(dt) || dt > now ? now : dt;
+      return base + r.EstimateTime * 1000;
+    }).filter(x => x > now - 20e3).sort((a, b) => a - b);
+    if (arr.length) out[it.id] = { at: new Date(arr[0]), sub: arr[1] ? `再下班 ${hhmm(new Date(arr[1]))}` : '', live: true };
+    else if (m.length) {
+      const r = m.find(x => x.NextBusTime) || m[0];
+      const st = r.StopStatus == null ? 1 : r.StopStatus;
+      out[it.id] = { word: BUS_STATUS[st] || '暫無資料', sub: r.NextBusTime ? `${hhmm(new Date(r.NextBusTime))} 發車` : '' };
+    } else out[it.id] = { word: '暫無資料' };
+  }
+  return out;
+}
+
+async function metroResults(list) {
+  const sys = list[0].sys, out = {};
+  if (sys === 'TMRT') {
+    const freq = await cached('m.TMRT.freq', 7, () => api('v2/Rail/Metro/Frequency/TMRT'));
+    const f = freq.find(x => servesServiceDay(x.ServiceDay)) || freq[0];
+    const now = new Date();
+    const cur = now.getHours() < 3 ? `${now.getHours() + 24}:${pad(now.getMinutes())}` : hhmm(now);
+    const h = f && (f.Headways || []).find(x => cur >= x.StartTime && cur < x.EndTime);
+    for (const it of list) out[it.id] = h ? { word: `每 ${h.MinHeadwayMins === h.MaxHeadwayMins ? h.MinHeadwayMins : h.MinHeadwayMins + '–' + h.MaxHeadwayMins} 分`, sub: '表定班距' } : { word: '已收班' };
+    return out;
+  }
+  let live = [];
+  try { live = await api(`v2/Rail/Metro/LiveBoard/${sys}`, { $select: 'StationID,LineID,TripHeadSign,EstimateTime,ServiceStatus' }); } catch (e) { }
+  const base = serviceDate(), now = Date.now();
+  for (const it of list) {
+    const tts = await cached(`m.${sys}.tt.${it.stationID}`, 7, () => api(`v2/Rail/Metro/StationTimeTable/${sys}`, { $filter: `StationID eq '${it.stationID}'` }));
+    const deps = [];
+    for (const t of tts) {
+      if ((it.line && t.LineID !== it.line) || (it.dir >= 0 && t.Direction !== it.dir) || !servesServiceDay(t.ServiceDay)) continue;
+      for (const x of t.Timetables || []) { const s = x.DepartureTime || x.ArrivalTime; if (s) { const d = timeToday(s, base).getTime(); if (d >= now - 30e3) deps.push(d); } }
+    }
+    deps.sort((a, b) => a - b);
+    const lv = live.filter(l => l.StationID === it.stationID && (!it.line || !l.LineID || l.LineID === it.line) &&
+      (it.dir < 0 || !(it.dests || []).length || it.dests.some(n => (l.TripHeadSign || '').includes(n))) && (l.ServiceStatus || 0) === 0)
+      .sort((a, b) => a.EstimateTime - b.EstimateTime);
+    if (lv.length && lv[0].EstimateTime === 0) out[it.id] = { word: '進站中', soon: true, sub: deps[1] ? `再下班 ${hhmm(new Date(deps[1]))}` : '' };
+    else if (lv.length && lv[0].EstimateTime > 0) out[it.id] = { at: new Date(now + lv[0].EstimateTime * 60e3), sub: '即時', live: true };
+    else if (deps.length) out[it.id] = { at: new Date(deps[0]), sub: `表定${deps[1] ? '・再下班 ' + hhmm(new Date(deps[1])) : ''}` };
+    else out[it.id] = { word: '已收班' };
+  }
+  return out;
+}
+
+async function traResult(it) {
+  const j = await cached(`tra.tt.${it.stationID}.${ymd()}`, 1, () => api(`v3/Rail/TRA/DailyStationTimetable/Today/Station/${it.stationID}`));
+  let lb = null; try { lb = await api(`v3/Rail/TRA/StationLiveBoard/Station/${it.stationID}`); } catch (e) { }
+  const delay = {}; for (const l of (lb && lb.StationLiveBoards) || []) delay[l.TrainNo] = l;
+  const base = new Date(); base.setHours(12, 0, 0, 0);
+  const now = Date.now(), deps = [];
+  for (const st of j.StationTimetables || []) {
+    if (it.dir >= 0 && st.Direction !== it.dir) continue;
+    for (const t of st.TimeTables || []) {
+      if (t.SuspendedFlag === 1 || t.DestinationStationID === it.stationID) continue;
+      const lv = delay[t.TrainNo]; if (lv && lv.RunningStatus === 2) continue;
+      const d = (lv && lv.DelayTime) || 0, time = t.DepartureTime || t.ArrivalTime;
+      const at = timeToday(time, base).getTime() + d * 60e3;
+      if (at >= now - 30e3) deps.push({ at, d, info: `${((t.TrainTypeName && t.TrainTypeName.Zh_tw) || '').replace(/\(.*$/, '')} 往${(t.DestinationStationName && t.DestinationStationName.Zh_tw) || ''}` });
+    }
+  }
+  deps.sort((a, b) => a.at - b.at);
+  return deps.length ? { at: new Date(deps[0].at), sub: `${deps[0].info}${deps[0].d ? ` 晚${deps[0].d}分` : ''}`, late: deps[0].d > 0 } : { word: '今日已無班次' };
+}
+
+async function thsrResult(it) {
+  const rows = await cached(`thsr.tt.${it.stationID}.${ymd()}`, 1, () => api(`v2/Rail/THSR/DailyTimetable/Station/${it.stationID}/${ymd()}`));
+  const base = new Date(); base.setHours(12, 0, 0, 0);
+  const now = Date.now();
+  const deps = rows.filter(t => t.Direction === it.dir).map(t => ({ at: timeToday((t.DepartureTime || '').slice(0, 5), base).getTime(), no: t.TrainNo }))
+    .filter(x => x.at >= now - 30e3).sort((a, b) => a.at - b.at);
+  return deps.length ? { at: new Date(deps[0].at), sub: `${deps[0].no} 次・表定` } : { word: '今日已無班次' };
+}
+
+async function bikeResults(list) {
+  const rows = await api(`v2/Bike/Availability/City/${list[0].city}`, {
+    $filter: list.map(i => `StationUID eq '${i.stationID}'`).join(' or '),
+    $select: 'StationUID,ServiceStatus,AvailableRentBikes,AvailableReturnBikes',
+  });
+  const out = {};
+  for (const it of list) {
+    const r = rows.find(x => x.StationUID === it.stationID);
+    out[it.id] = !r ? { word: '暫無資料' } : r.ServiceStatus !== 1 ? { word: '暫停營運' } : { word: `借 ${r.AvailableRentBikes}`, sub: `還 ${r.AvailableReturnBikes}`, dim: r.AvailableRentBikes === 0 };
+  }
+  return out;
+}
+
+async function loadResults(list) {
+  const out = {}, jobs = [];
+  const group = (arr, key) => { const g = {}; for (const it of arr) (g[key(it)] = g[key(it)] || []).push(it); return Object.values(g); };
+  const run = async (arr, fn) => { try { Object.assign(out, await fn(arr)); } catch (e) { for (const it of arr) out[it.id] = { word: '查詢失敗', sub: String(e.message || e).slice(0, 16) }; } };
+  for (const g of group(list.filter(i => i.type === 'bus'), i => i.area + '|' + i.route)) jobs.push(run(g, busResults));
+  for (const g of group(list.filter(i => i.type === 'metro'), i => i.sys)) jobs.push(run(g, metroResults));
+  for (const it of list.filter(i => i.type === 'tra')) jobs.push(run([it], async a => ({ [a[0].id]: await traResult(a[0]) })));
+  for (const it of list.filter(i => i.type === 'thsr')) jobs.push(run([it], async a => ({ [a[0].id]: await thsrResult(a[0]) })));
+  for (const g of group(list.filter(i => i.type === 'bike'), i => i.city)) jobs.push(run(g, bikeResults));
+  await Promise.all(jobs);
+  return out;
+}
+
+/* ── 小工具畫面 ─────────────────────── */
+function badgeOf(it) {
+  if (it.type === 'bus') return { t: it.only || it.route, s: AREA[it.area] || '公車' };
+  if (it.type === 'metro') return { t: it.stationID, s: METRO_SHORT[it.sys] || it.sys, color: LINE_COLOR[`${it.sys}.${it.line}`] };
+  if (it.type === 'tra') return { t: '台鐵', s: 'TRA' };
+  if (it.type === 'thsr') return { t: '高鐵', s: 'THSR' };
+  if (it.type === 'bike') return { t: 'YB', s: 'YouBike' };
+  return { t: '', s: '' };
+}
+
+function buildWidget(tabName, list, res, err) {
+  const fam = config.widgetFamily || 'large';
+  const max = { small: 3, medium: 3, large: 7, extraLarge: 7 }[fam] || 3;
+  const compact = fam === 'small';
+  const w = new ListWidget();
+  w.backgroundColor = C.bg;
+  w.setPadding(compact ? 12 : 14, 14, compact ? 10 : 12, 14);
+  w.url = WEB_URL;
+  w.refreshAfterDate = new Date(Date.now() + 5 * 60e3);
+
+  const head = w.addStack(); head.centerAlignContent();
+  const h1 = head.addText('下一班'); h1.font = new Font('Georgia-Bold', compact ? 14 : 16); h1.textColor = C.text;
+  head.addSpacer(6);
+  const tn = head.addText(tabName || ''); tn.font = Font.semiboldSystemFont(compact ? 11 : 12); tn.textColor = C.accent;
+  head.addSpacer();
+  const up = head.addText(hhmm(new Date())); up.font = Font.systemFont(10); up.textColor = C.muted;
+  w.addSpacer(compact ? 4 : 6);
+
+  if (err) {
+    const t = w.addText(err); t.font = Font.systemFont(12); t.textColor = C.muted;
+    w.addSpacer(); return w;
+  }
+  if (!list.length) {
+    const t = w.addText('這個分頁沒有項目。在 Scriptable 執行一次這個腳本，選「匯入清單」。'); t.font = Font.systemFont(12); t.textColor = C.muted;
+    w.addSpacer(); return w;
+  }
+
+  list.slice(0, max).forEach((it, i) => {
+    if (i) { const hr = w.addStack(); hr.size = new Size(0, 0.5); hr.backgroundColor = C.line; hr.addSpacer(); w.addSpacer(compact ? 3 : 4); }
+    const r = res[it.id] || { word: '…' };
+    const row = w.addStack(); row.centerAlignContent();
+
+    const b = badgeOf(it);
+    if (!compact) {
+      const bs = row.addStack(); bs.layoutVertically(); bs.size = new Size(54, 0);
+      const bt = bs.addText(b.t); bt.font = new Font('Georgia-Bold', b.t.length > 4 ? 13 : 16); bt.textColor = b.color ? new Color(b.color) : C.text; bt.lineLimit = 1; bt.minimumScaleFactor = 0.6;
+      const bl = bs.addText(b.s); bl.font = Font.mediumSystemFont(8.5); bl.textColor = C.muted;
+      row.addSpacer(6);
+    }
+    const mid = row.addStack(); mid.layoutVertically();
+    const name = mid.addText(compact ? `${b.t} ${it.nick || it.stopName || it.stationName}` : (it.nick ? `${it.nick}・` : '') + (it.stopName || it.stationName));
+    name.font = Font.semiboldSystemFont(compact ? 11 : 13); name.textColor = C.text; name.lineLimit = 1; name.minimumScaleFactor = 0.75;
+    if (!compact) { const tw = mid.addText(it.toward || ''); tw.font = Font.systemFont(10); tw.textColor = C.muted; tw.lineLimit = 1; }
+    row.addSpacer();
+
+    const right = row.addStack(); right.layoutVertically();
+    const ra = right.addStack(); ra.addSpacer();
+    if (r.at) {
+      const mins = (r.at.getTime() - Date.now()) / 60e3;
+      if (mins < 1) { const t = ra.addText('進站中'); t.font = Font.boldSystemFont(compact ? 13 : 15); t.textColor = C.accent; }
+      else if (mins >= 90) { const t = ra.addText(hhmm(r.at)); t.font = new Font('Georgia-Bold', compact ? 15 : 18); t.textColor = C.text; }
+      else {
+        // 系統會自己倒數（例如「5 分鐘」），不用等小工具更新
+        const t = ra.addDate(r.at); t.applyRelativeStyle(); t.rightAlignText();
+        t.font = new Font('Georgia-Bold', compact ? 14 : 17); t.textColor = mins <= 3 || r.late ? C.accent : C.text;
+      }
+    } else {
+      const t = ra.addText(r.word || ''); t.font = Font.boldSystemFont(compact ? 12 : 14); t.textColor = r.soon ? C.accent : (r.dim ? C.muted : C.text); t.lineLimit = 1;
+    }
+    if (!compact) {
+      const rb = right.addStack(); rb.addSpacer();
+      const sub = (r.at && r.at.getTime() - Date.now() < 90 * 60e3 ? `${hhmm(r.at)} ` : '') + (r.sub || '');
+      const t = rb.addText(sub); t.font = Font.systemFont(9.5); t.textColor = r.late ? C.accent : C.muted; t.lineLimit = 1;
+    }
+    w.addSpacer(compact ? 3 : 4);
+  });
+  w.addSpacer();
+  return w;
+}
+
+/* ── 設定（在 Scriptable App 裡執行時） ───── */
+async function setup() {
+  const data = kc.get(K.list, null);
+  const a = new Alert();
+  a.title = '下一班 小工具';
+  a.message = `金鑰：${kc.get(K.id, '') ? '已設定' : '還沒設定'}\n清單：${data ? `${data.tabs.length} 個分頁、${data.items.length} 個項目` : '還沒匯入'}`;
+  a.addAction('設定 TDX 金鑰');
+  a.addAction('匯入清單（先在網頁版／電腦版複製備份）');
+  a.addAction('預覽：大');
+  a.addAction('預覽：中');
+  a.addAction('預覽：小');
+  a.addCancelAction('結束');
+  const i = await a.presentSheet();
+  if (i === 0) {
+    const k = new Alert(); k.title = 'TDX 金鑰';
+    k.message = '在 TDX「會員中心 → 資料服務 → API 金鑰」複製。';
+    k.addTextField('Client Id', kc.get(K.id, ''));
+    k.addSecureTextField('Client Secret', kc.get(K.secret, ''));
+    k.addAction('儲存'); k.addCancelAction('取消');
+    if ((await k.present()) === 0) {
+      kc.set(K.id, k.textFieldValue(0).trim()); kc.set(K.secret, k.textFieldValue(1).trim());
+      if (Keychain.contains(K.token)) Keychain.remove(K.token);
+      try { await getToken(true); await notice('金鑰可以用 ✓'); } catch (e) { await notice('金鑰測試失敗：' + e.message); }
+    }
+    return setup();
+  }
+  if (i === 1) {
+    const k = new Alert(); k.title = '匯入清單';
+    k.message = '在電腦版或網頁版按「設定 → 備份／搬到另一台裝置 → 複製」，傳到手機後拷貝，再回來按「從剪貼簿匯入」。';
+    k.addAction('從剪貼簿匯入'); k.addCancelAction('取消');
+    if ((await k.present()) === 0) {
+      try {
+        let v = JSON.parse(Pasteboard.paste() || ''), tabs;
+        if (Array.isArray(v)) { tabs = [{ id: 't', name: '全部' }]; v.forEach(x => x.tab = 't'); }
+        else { tabs = v.tabs; v = v.items; }
+        if (!Array.isArray(v) || !Array.isArray(tabs) || !tabs.length) throw new Error();
+        for (const it of v) {
+          if (it.type === 'trtc') { it.type = 'metro'; it.sys = 'TRTC'; }
+          if (it.type === 'tmrt') { it.type = 'metro'; it.sys = 'TMRT'; it.line = 'G'; }
+        }
+        kc.set(K.list, { tabs, items: v });
+        await notice(`已匯入 ${tabs.length} 個分頁、${v.length} 個項目。\n分頁：${tabs.map(t => t.name).join('、')}`);
+      } catch (e) { await notice('剪貼簿裡不是備份文字，請重新複製。'); }
+    }
+    return setup();
+  }
+  if (i >= 2 && i <= 4) {
+    const fam = ['large', 'medium', 'small'][i - 2];
+    const w = await makeWidget(fam);
+    if (fam === 'large') await w.presentLarge(); else if (fam === 'medium') await w.presentMedium(); else await w.presentSmall();
+    return setup();
+  }
+}
+async function notice(msg) { const n = new Alert(); n.message = msg; n.addAction('好'); await n.present(); }
+
+async function makeWidget(famOverride) {
+  if (famOverride) config.widgetFamily = config.widgetFamily || famOverride;
+  const data = kc.get(K.list, null);
+  if (!data) return buildWidget('', [], {}, '在 Scriptable 執行一次這個腳本，設定金鑰並匯入清單。');
+  const want = (args.widgetParameter || '').trim();
+  const tab = data.tabs.find(t => t.name === want) || data.tabs[0];
+  const list = data.items.filter(it => it.tab === tab.id && !it.hidden);
+  const max = { small: 3, medium: 3, large: 7, extraLarge: 7 }[config.widgetFamily || famOverride] || 7;
+  let res = {}, err = '';
+  if (!kc.get(K.id, '')) err = '還沒設定 TDX 金鑰：在 Scriptable 執行一次這個腳本。';
+  else { try { res = await loadResults(list.slice(0, max)); } catch (e) { err = '更新失敗：' + e.message; } }
+  return buildWidget(tab.name, list, res, err);
+}
+
+if (config.runsInWidget) {
+  Script.setWidget(await makeWidget());
+} else {
+  await setup();
+}
+Script.complete();

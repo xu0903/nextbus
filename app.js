@@ -1,0 +1,912 @@
+'use strict';
+/* 下一班：公車／客運／捷運／台鐵／高鐵／YouBike 到站看板（資料：交通部 TDX） */
+
+const API = 'https://tdx.transportdata.tw/api/basic';
+const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
+
+const BUS_AREAS = [
+  ['InterCity', '公路客運／國道客運（1579、2088A…）', '客運'],
+  ['City/Keelung', '基隆市', '基隆'], ['City/Taipei', '臺北市', '台北'], ['City/NewTaipei', '新北市', '新北'],
+  ['City/Taoyuan', '桃園市', '桃園'], ['City/Hsinchu', '新竹市', '竹市'], ['City/HsinchuCounty', '新竹縣', '竹縣'],
+  ['City/MiaoliCounty', '苗栗縣', '苗栗'], ['City/Taichung', '臺中市', '台中'], ['City/ChanghuaCounty', '彰化縣', '彰化'],
+  ['City/NantouCounty', '南投縣', '南投'], ['City/YunlinCounty', '雲林縣', '雲林'], ['City/Chiayi', '嘉義市', '嘉市'],
+  ['City/ChiayiCounty', '嘉義縣', '嘉縣'], ['City/Tainan', '臺南市', '台南'], ['City/Kaohsiung', '高雄市', '高雄'],
+  ['City/PingtungCounty', '屏東縣', '屏東'], ['City/YilanCounty', '宜蘭縣', '宜蘭'], ['City/HualienCounty', '花蓮縣', '花蓮'],
+  ['City/TaitungCounty', '臺東縣', '台東'], ['City/KinmenCounty', '金門縣', '金門'], ['City/PenghuCounty', '澎湖縣', '澎湖'],
+  ['City/LienchiangCounty', '連江縣', '馬祖'],
+];
+const AREA_NAME = Object.fromEntries(BUS_AREAS.map(a => [a[0], a[2]]));
+const QUICK_ROUTES = {
+  'City/Keelung': ['103', '104'],
+  'InterCity': ['1579', '2088A', '2088'],
+  'City/Taichung': ['200', '61', '107', '108'],
+};
+const METRO = {
+  TRTC: { name: '台北捷運', short: '北捷', lines: { BL: ['板南線', '#0070bd'], BR: ['文湖線', '#c48c31'], R: ['淡水信義線', '#e3002c'], G: ['松山新店線', '#008659'], O: ['中和新蘆線', '#f8b61c'], Y: ['環狀線', '#ffdb00'] } },
+  NTMC: { name: '新北捷運（環狀線）', short: '新北', lines: { Y: ['環狀線', '#ffdb00'] } },
+  TYMC: { name: '桃園機場捷運', short: '機捷', lines: { A: ['機場線', '#8246af'] } },
+  TMRT: { name: '台中捷運', short: '中捷', lines: { G: ['綠線', '#8cc540'] }, headway: true },
+  KRTC: { name: '高雄捷運', short: '高捷', lines: { R: ['紅線', '#e2211c'], O: ['橘線', '#faa73f'] } },
+  KLRT: { name: '高雄輕軌', short: '高雄輕軌', lines: { C: ['環狀輕軌', '#7cbd52'] } },
+  NTDLRT: { name: '淡海輕軌', short: '淡海', lines: { V: ['淡海輕軌', '#e4002b'] } },
+  NTALRT: { name: '安坑輕軌', short: '安坑', lines: { K: ['安坑輕軌', '#c5a46a'] } },
+};
+const lineInfo = (sys, line) => {
+  const s = METRO[sys] || { lines: {} };
+  return s.lines[line] || Object.values(s.lines)[0] || [line || '', '#888'];
+};
+const BIKE_CITIES = [
+  ['Taipei', '臺北市'], ['NewTaipei', '新北市'], ['Taoyuan', '桃園市'], ['Hsinchu', '新竹市'], ['HsinchuCounty', '新竹縣'],
+  ['MiaoliCounty', '苗栗縣'], ['Taichung', '臺中市'], ['ChanghuaCounty', '彰化縣'], ['YunlinCounty', '雲林縣'],
+  ['Chiayi', '嘉義市'], ['ChiayiCounty', '嘉義縣'], ['Tainan', '臺南市'], ['Kaohsiung', '高雄市'],
+  ['PingtungCounty', '屏東縣'], ['HualienCounty', '花蓮縣'], ['TaitungCounty', '臺東縣'],
+];
+const BUS_STATUS = { 1: '尚未發車', 2: '交管不停靠', 3: '末班已過', 4: '今日未營運' };
+const WEEK = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+const hhmm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const ymd = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const byId = (a, b) => a.id.localeCompare(b.id, 'en', { numeric: true });
+
+/* ── 儲存 ─────────────────────────── */
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('bb.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('bb.' + k, JSON.stringify(v)); } catch { /* 空間滿了就算了 */ } },
+  del(k) { localStorage.removeItem('bb.' + k); },
+};
+// 清掉過期的快取
+try {
+  for (const k of Object.keys(localStorage)) {
+    if (!k.startsWith('bb.c.')) continue;
+    const v = JSON.parse(localStorage.getItem(k));
+    if (!v || !v.exp || v.exp < Date.now()) localStorage.removeItem(k);
+  }
+} catch { }
+
+let cfg = Object.assign({ clientId: '', clientSecret: '', refresh: 30 }, store.get('cfg', {}));
+let items = store.get('items', []);
+// 舊版的捷運項目換成新格式
+for (const it of items) {
+  if (it.type === 'trtc') { it.type = 'metro'; it.sys = 'TRTC'; }
+  if (it.type === 'tmrt') { it.type = 'metro'; it.sys = 'TMRT'; it.line = 'G'; }
+}
+let tabs = store.get('tabs', null);
+let curTab = store.get('tab', '');
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+const saveTabs = () => { store.set('tabs', tabs); store.set('tab', curTab); };
+// 第一次用（或舊版沒有分頁）：依地區自動分成「基隆」「台中」
+if (!Array.isArray(tabs) || !tabs.length) {
+  const isTc = it => (it.type === 'bus' && it.area === 'City/Taichung') || it.sys === 'TMRT';
+  const kl = { id: newId(), name: '基隆' }, tc = { id: newId() + 'b', name: '台中' };
+  tabs = [kl, tc];
+  for (const it of items) it.tab = isTc(it) ? tc.id : kl.id;
+  curTab = kl.id;
+  saveTabs();
+}
+if (!tabs.some(t => t.id === curTab)) curTab = tabs[0].id;
+for (const it of items) if (!tabs.some(t => t.id === it.tab)) it.tab = tabs[0].id;
+store.set('items', items);
+const inTab = it => it.tab === curTab;
+const results = {};          // id -> 顯示用資料
+let lastSync = 0, lastAttempt = 0, syncing = false, editing = false, lastError = '';
+
+const hasKey = () => !!(cfg.clientId && cfg.clientSecret);
+const saveItems = () => store.set('items', items);
+
+/* ── TDX 連線 ─────────────────────── */
+class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
+
+async function getToken(force) {
+  if (!hasKey()) return null;
+  const t = store.get('token');
+  if (!force && t && t.id === cfg.clientId && t.exp > Date.now() + 60e3) return t.access;
+  const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: cfg.clientId, client_secret: cfg.clientSecret });
+  let r;
+  try {
+    r = await fetch(TOKEN_URL, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body });
+  } catch { throw new ApiError('連不上 TDX，請檢查網路', 0); }
+  if (!r.ok) {
+    store.del('token');
+    throw new ApiError(r.status === 400 || r.status === 401 ? 'TDX 金鑰不正確，請到「設定」檢查' : `取得 TDX 授權失敗（${r.status}）`, r.status);
+  }
+  const j = await r.json();
+  store.set('token', { id: cfg.clientId, access: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 });
+  return j.access_token;
+}
+
+// path 以 v2/ 或 v3/ 開頭
+async function api(path, params = {}) {
+  const q = Object.entries({ ...params, $format: 'JSON' }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+  const url = `${API}/${path}?${q}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await getToken(attempt > 0);
+    let r;
+    try {
+      r = await fetch(url, { headers: token ? { authorization: 'Bearer ' + token } : {} });
+    } catch { throw new ApiError('連不上 TDX，請檢查網路', 0); }
+    if (r.status === 401 && token && attempt === 0) continue;
+    if (r.status === 429) {
+      throw new ApiError(hasKey() ? '查詢太頻繁，稍後會自動再試' : '今天的免金鑰查詢次數（20 次）用完了，請到「設定」填 TDX 金鑰', 429);
+    }
+    if (!r.ok) {
+      let m = ''; try { m = (await r.json()).Message || ''; } catch { }
+      throw new ApiError(`TDX 回應錯誤（${r.status}）${m ? '：' + m : ''}`, r.status);
+    }
+    return r.json();
+  }
+}
+
+/* 快取：很少變的資料（站牌、車站、時刻表）存起來，省查詢次數 */
+async function cached(key, days, fn) {
+  const c = store.get('c.' + key);
+  if (c && c.exp > Date.now()) return c.v;
+  const v = await fn();
+  store.set('c.' + key, { exp: Date.now() + days * 864e5, v });
+  return v;
+}
+
+/* ── 各種資料 ─────────────────────── */
+async function busStopsOfRoute(area, route) {
+  return cached(`sor.${area}.${route}`, 7, async () => {
+    const rows = await api(`v2/Bus/StopOfRoute/${area}/${encodeURIComponent(route)}`);
+    return rows.filter(r => r.RouteName?.Zh_tw === route).map(r => ({
+      sub: r.SubRouteUID, subName: r.SubRouteName?.Zh_tw || route, dir: r.Direction,
+      stops: (r.Stops || []).map(s => ({ uid: s.StopUID, name: s.StopName?.Zh_tw || '' })),
+    }));
+  });
+}
+
+const metroStations = sys => cached(`m.${sys}.st`, 30, async () =>
+  (await api(`v2/Rail/Metro/Station/${sys}`, { $select: 'StationID,StationName' }))
+    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID })).sort(byId));
+
+const metroTimetable = (sys, id) => cached(`m.${sys}.tt.${id}`, 7, async () =>
+  (await api(`v2/Rail/Metro/StationTimeTable/${sys}`, { $filter: `StationID eq '${id}'` })).map(t => ({
+    line: t.LineID, dir: t.Direction, dest: t.DestinationStationName?.Zh_tw || '', days: t.ServiceDay || {},
+    times: (t.Timetables || []).map(x => x.DepartureTime || x.ArrivalTime).filter(Boolean),
+  })));
+
+const tmrtFrequency = () => cached('m.TMRT.freq', 7, async () =>
+  (await api('v2/Rail/Metro/Frequency/TMRT')).map(f => ({
+    days: f.ServiceDay || {}, start: f.OperationTime?.StartTime, end: f.OperationTime?.EndTime,
+    heads: (f.Headways || []).map(h => ({ s: h.StartTime, e: h.EndTime, min: h.MinHeadwayMins, max: h.MaxHeadwayMins })),
+  })));
+
+const shortType = s => (s || '').replace(/\(.*$/, '').replace(/（.*$/, '').trim();
+const traStations = () => cached('tra.st', 30, async () =>
+  ((await api('v3/Rail/TRA/Station')).Stations || [])
+    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID })).sort(byId));
+const traTimetable = id => cached(`tra.tt.${id}.${ymd()}`, 1, async () => {
+  const j = await api(`v3/Rail/TRA/DailyStationTimetable/Today/Station/${id}`);
+  const out = [];
+  for (const st of j.StationTimetables || []) for (const t of st.TimeTables || []) {
+    if (t.SuspendedFlag === 1 || t.DestinationStationID === id) continue;   // 停駛、或在本站終點（只到站不發車）
+    out.push({ dir: st.Direction, no: t.TrainNo, type: shortType(t.TrainTypeName?.Zh_tw), dest: t.DestinationStationName?.Zh_tw || '',
+      time: t.DepartureTime || t.ArrivalTime });
+  }
+  return out;
+});
+
+const thsrStations = () => cached('thsr.st', 30, async () =>
+  (await api('v2/Rail/THSR/Station', { $select: 'StationID,StationName' }))
+    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID })).sort(byId));
+const thsrTimetable = id => cached(`thsr.tt.${id}.${ymd()}`, 1, async () =>
+  (await api(`v2/Rail/THSR/DailyTimetable/Station/${id}/${ymd()}`)).map(t => ({
+    dir: t.Direction, no: t.TrainNo, dest: t.EndingStationName?.Zh_tw || '', time: (t.DepartureTime || t.ArrivalTime || '').slice(0, 5),
+  })));
+
+const bikeName = s => (s || '').replace(/^YouBike\s*\d(\.\d)?_?/i, '');
+const bikeStations = city => cached(`bike.st.${city}`, 7, async () =>
+  (await api(`v2/Bike/Station/City/${city}`, { $select: 'StationUID,StationName' }))
+    .map(s => ({ id: s.StationUID, name: bikeName(s.StationName?.Zh_tw) || s.StationUID })));
+
+/* 時刻字串 → 今天的 Date（凌晨 0–3 點算當天深夜的班次） */
+function timeToday(t, base = new Date()) {
+  const [h, m] = t.split(':').map(Number);
+  const d = new Date(base); d.setHours(h < 3 ? h + 24 : h, m, 0, 0);
+  return d;
+}
+// 凌晨 0–3 點仍算前一天的營運日
+function serviceDate() { const d = new Date(); if (d.getHours() < 3) d.setDate(d.getDate() - 1); d.setHours(12, 0, 0, 0); return d; }
+const servesServiceDay = days => !!days[WEEK[serviceDate().getDay()]];
+
+/* ── 更新 ─────────────────────────── */
+async function refresh(manual) {
+  if (syncing) return;
+  const targets = items.filter(it => inTab(it) && (!it.hidden || $('#more').open));
+  if (!targets.length) { render(); return; }
+  syncing = true; lastAttempt = Date.now(); $('#btnRefresh').classList.add('spin');
+  lastError = '';
+  const jobs = [];
+  const group = (list, key) => { const g = {}; for (const it of list) (g[key(it)] ||= []).push(it); return Object.values(g); };
+
+  // 公車：同一條路線的站牌合併成一次查詢
+  for (const list of group(targets.filter(i => i.type === 'bus'), i => i.area + '|' + i.route)) jobs.push(guard(list, refreshBus));
+  for (const list of group(targets.filter(i => i.type === 'metro'), i => i.sys)) jobs.push(guard(list, list[0].sys === 'TMRT' ? refreshTmrt : refreshMetro));
+  for (const it of targets.filter(i => i.type === 'tra')) jobs.push(guard([it], refreshTra));
+  for (const it of targets.filter(i => i.type === 'thsr')) jobs.push(guard([it], refreshThsr));
+  for (const list of group(targets.filter(i => i.type === 'bike'), i => i.city)) jobs.push(guard(list, refreshBike));
+
+  const out = await Promise.allSettled(jobs);
+  const fail = out.find(o => o.status === 'rejected');
+  if (fail) lastError = fail.reason?.message || String(fail.reason);
+  if (out.some(o => o.status === 'fulfilled')) lastSync = Date.now();
+  syncing = false; $('#btnRefresh').classList.remove('spin');
+  render();
+  if (manual && fail) showBanner(lastError);
+}
+// 失敗時保留舊資料並標記錯誤
+async function guard(list, fn) {
+  try { await fn(list); } catch (e) {
+    for (const it of list) results[it.id] = { ...(results[it.id] || {}), error: e.message };
+    throw e;
+  }
+}
+
+async function refreshBus(list) {
+  const { area, route } = list[0];
+  const uids = [...new Set(list.map(i => i.stopUID))];
+  const rows = await api(`v2/Bus/EstimatedTimeOfArrival/${area}/${encodeURIComponent(route)}`, {
+    $filter: uids.map(u => `StopUID eq '${u}'`).join(' or '),
+    $select: 'StopUID,Direction,RouteName,SubRouteName,EstimateTime,StopStatus,NextBusTime,IsLastBus,DataTime',
+  });
+  const now = Date.now();
+  for (const it of list) {
+    let m = rows.filter(r => r.StopUID === it.stopUID && r.RouteName?.Zh_tw === route && (!it.only || r.SubRouteName?.Zh_tw === it.only));
+    const sameDir = m.filter(r => r.Direction === it.dir);
+    if (sameDir.length) m = sameDir;
+    // 同一站可能有好幾筆（不同車、區間車、舊資料）：用資料時間＋預估秒數換成到站時刻，丟掉已經過去的
+    const arr = m.filter(r => r.EstimateTime != null && (r.StopStatus === 0 || r.StopStatus == null)).map(r => {
+      const dt = Date.parse(r.DataTime); const base = isNaN(dt) || dt > now ? now : dt;
+      return { at: base + r.EstimateTime * 1000, last: !!r.IsLastBus, sub: r.SubRouteName?.Zh_tw || '' };
+    }).filter(x => x.at > now - 20e3).sort((x, y) => x.at - y.at)
+      .filter((x, i, a) => !i || x.at - a[i - 1].at > 45e3);   // 去掉重複的同一台車
+    if (arr.length) {
+      const variant = x => (!it.only && x.sub && x.sub !== route ? x.sub : '');
+      results[it.id] = { kind: 'count', at: arr[0].at, last: arr[0].last, variant: variant(arr[0]),
+        next: arr[1] ? { at: arr[1].at, variant: variant(arr[1]) } : null };
+    } else if (m.length) {
+      const r = m.find(x => x.NextBusTime) || m[0];
+      const st = r.StopStatus ?? 1;
+      let sub = '';
+      if (r.NextBusTime) { const d = new Date(r.NextBusTime); if (!isNaN(d)) sub = `下一班 ${hhmm(d)} 發車`; }
+      results[it.id] = { kind: 'word', word: BUS_STATUS[st] || '暫無資料', sub, dim: st !== 1 || !sub };
+    } else {
+      results[it.id] = { kind: 'word', word: '暫無資料', dim: true };
+    }
+  }
+}
+
+async function refreshMetro(list) {
+  const sys = list[0].sys;
+  // 即時看板（一次查整個系統）。台北捷運只有「列車進站中」，高雄、機捷等有倒數分鐘
+  let live = null;
+  try { live = await api(`v2/Rail/Metro/LiveBoard/${sys}`, { $select: 'StationID,LineID,TripHeadSign,DestinationStationName,EstimateTime,ServiceStatus' }); } catch { }
+  const errs = [];
+  const base = serviceDate(), now = Date.now();
+  for (const it of list) {
+    try {
+      const tts = (await metroTimetable(sys, it.stationID)).filter(t =>
+        (!it.line || t.line === it.line) && (it.dir < 0 || t.dir === it.dir) && servesServiceDay(t.days));
+      const deps = [];
+      for (const t of tts) for (const s of t.times) {
+        const d = timeToday(s, base).getTime();
+        if (d >= now - 30e3) deps.push({ at: d, info: `表定 ${s.slice(0, 5)}` });
+      }
+      deps.sort((a, b) => a.at - b.at);
+      const uniq = deps.filter((d, i) => !i || d.at !== deps[i - 1].at).slice(0, 3);
+      const lv = (live || []).filter(l => l.StationID === it.stationID && (!it.line || !l.LineID || l.LineID === it.line) &&
+        (it.dir < 0 || !(it.dests || []).length || it.dests.some(n => (l.TripHeadSign || '').includes(n) || l.DestinationStationName?.Zh_tw === n)));
+      const lvOk = lv.filter(l => (l.ServiceStatus ?? 0) === 0 && l.EstimateTime != null).sort((a, b) => a.EstimateTime - b.EstimateTime);
+      const liveMin = lvOk.length ? lvOk[0].EstimateTime : null;
+      if (uniq.length || liveMin != null) results[it.id] = { kind: 'deps', deps: uniq, liveMin, liveAt: now };
+      else if (lv.length && BUS_STATUS[lv[0].ServiceStatus]) results[it.id] = { kind: 'word', word: BUS_STATUS[lv[0].ServiceStatus], dim: true };
+      else results[it.id] = { kind: 'word', word: '今日已收班', dim: true };
+    } catch (e) {
+      results[it.id] = { ...(results[it.id] || {}), error: e.message };
+      errs.push(e);
+    }
+  }
+  if (errs.length) throw errs[0];
+}
+
+async function refreshTmrt(list) {
+  const freq = await tmrtFrequency();
+  const f0 = freq.find(x => servesServiceDay(x.days)) || freq[0];
+  const f = f0 && { ...f0, start: f0.start || '06:00', end: f0.end || '24:00' };
+  const now = new Date();
+  const cur = now.getHours() < 3 ? `${pad(now.getHours() + 24)}:${pad(now.getMinutes())}` : hhmm(now);
+  for (const it of list) {
+    if (!f) { results[it.id] = { kind: 'word', word: '暫無資料', dim: true }; continue; }
+    const h = f.heads.find(x => cur >= x.s && cur < x.e);
+    if (cur < f.start) results[it.id] = { kind: 'word', word: '尚未營運', sub: `首班 ${f.start}`, dim: true };
+    else if (!h || cur >= f.end) results[it.id] = { kind: 'word', word: '今日已收班', sub: `末班約 ${f.end}`, dim: true };
+    else results[it.id] = { kind: 'headway', min: h.min, max: h.max, sub: `表定班距 · 末班約 ${f.end === '24:00' ? '00:00' : f.end}` };
+  }
+}
+
+async function refreshTra([it]) {
+  const [tt, lbj] = await Promise.all([
+    traTimetable(it.stationID),
+    api(`v3/Rail/TRA/StationLiveBoard/Station/${it.stationID}`).catch(() => null),
+  ]);
+  const delay = {};
+  for (const l of lbj?.StationLiveBoards || []) delay[l.TrainNo] = { d: l.DelayTime || 0, cancel: l.RunningStatus === 2 };
+  const base = new Date(); base.setHours(12, 0, 0, 0);
+  const now = Date.now();
+  const deps = tt.filter(t => (it.dir < 0 || t.dir === it.dir) && t.time && !delay[t.no]?.cancel).map(t => {
+    const sched = timeToday(t.time, base).getTime(), d = delay[t.no]?.d || 0;
+    return { at: sched + d * 60e3, delay: d, info: `${t.type} ${t.no} 往${t.dest} ${t.time.slice(0, 5)}` };
+  }).filter(x => x.at >= now - 30e3).sort((a, b) => a.at - b.at).slice(0, 3);
+  results[it.id] = deps.length ? { kind: 'deps', deps } : { kind: 'word', word: '今日已無班次', dim: true };
+}
+
+async function refreshThsr([it]) {
+  const tt = await thsrTimetable(it.stationID);
+  const base = new Date(); base.setHours(12, 0, 0, 0);
+  const now = Date.now();
+  const deps = tt.filter(t => t.dir === it.dir && t.time).map(t => ({ at: timeToday(t.time, base).getTime(), info: `${t.no} 往${t.dest} ${t.time}` }))
+    .filter(x => x.at >= now - 30e3).sort((a, b) => a.at - b.at).slice(0, 3);
+  results[it.id] = deps.length ? { kind: 'deps', deps } : { kind: 'word', word: '今日已無班次', dim: true };
+}
+
+async function refreshBike(list) {
+  const city = list[0].city;
+  const rows = await api(`v2/Bike/Availability/City/${city}`, {
+    $filter: list.map(i => `StationUID eq '${i.stationID}'`).join(' or '),
+    $select: 'StationUID,ServiceStatus,AvailableRentBikes,AvailableReturnBikes,AvailableRentBikesDetail',
+  });
+  for (const it of list) {
+    const r = rows.find(x => x.StationUID === it.stationID);
+    if (!r) results[it.id] = { kind: 'word', word: '暫無資料', dim: true };
+    else if (r.ServiceStatus !== 1) results[it.id] = { kind: 'word', word: r.ServiceStatus === 2 ? '暫停營運' : '停止營運', dim: true };
+    else results[it.id] = { kind: 'bike', rent: r.AvailableRentBikes ?? 0, ret: r.AvailableReturnBikes ?? 0, ebike: r.AvailableRentBikesDetail?.ElectricBikes };
+  }
+}
+
+/* ── 畫面 ─────────────────────────── */
+function badgeHtml(it) {
+  if (it.type === 'bus') {
+    const name = it.only || it.route;
+    return `<b class="${name.length > 4 ? 'small' : ''}">${esc(name)}</b><span class="label">${esc(AREA_NAME[it.area] || '')}${it.area === 'InterCity' ? '' : '公車'}</span>`;
+  }
+  if (it.type === 'metro') {
+    const [name, color] = lineInfo(it.sys, it.line);
+    return `<b class="small"><span class="line-dot" style="background:${color}"></span>${esc(it.stationID)}</b><span class="label">${esc(METRO[it.sys]?.short || it.sys)} ${esc(name.replace(/線$/, '').slice(0, 4))}</span>`;
+  }
+  if (it.type === 'tra') return `<b class="cjk">台鐵</b><span class="label">TRA</span>`;
+  if (it.type === 'thsr') return `<b class="cjk">高鐵</b><span class="label">THSR</span>`;
+  if (it.type === 'bike') return `<b class="tiny">YouBike</b><span class="label">${esc((BIKE_CITIES.find(c => c[0] === it.city) || [, ''])[1])}</span>`;
+  return '';
+}
+
+function etaHtml(it) {
+  const r = results[it.id];
+  if (!r) return `<div class="eta dim"><div class="word">${it.hidden && !$('#more').open ? '' : '…'}</div></div>`;
+  if (r.error && !r.kind) return `<div class="eta err"><div class="word">查詢失敗</div><div class="sub">${esc(shortErr(r.error))}</div></div>`;
+  const stale = r.error ? `<div class="sub" title="${esc(r.error)}">（更新失敗，顯示舊資料）</div>` : '';
+  const now = Date.now();
+  if (r.kind === 'count') {
+    const sec = Math.round((r.at - now) / 1000);
+    const tags = (r.variant ? `<span class="tag">${esc(r.variant)}</span>` : '') + (r.last ? '<span class="tag">末班</span>' : '');
+    const nm = r.next ? Math.max(0, Math.floor((r.next.at - now) / 60000)) : null;
+    const nextTxt = r.next ? `再下班 ${nm} 分${r.next.variant ? '（' + esc(r.next.variant) + '）' : ''}` : '';
+    if (sec < 60) return `<div class="eta soon"><div class="word">進站中${tags}</div><div class="sub">${nextTxt}</div>${stale}</div>`;
+    const min = Math.floor(sec / 60);
+    const word = nextTxt || (min <= 2 ? '即將到站' : `約 ${hhmm(new Date(r.at))} 到`);
+    return `<div class="eta${min <= 3 ? ' soon' : ''}"><div class="big">${min}<small>分</small></div><div class="sub">${tags}${tags ? ' ' : ''}${word}</div>${stale}</div>`;
+  }
+  if (r.kind === 'deps') {
+    const next = (r.deps || []).filter(d => d.at > now - 30e3);
+    const later = next[1] ? `再下班 ${hhmm(new Date(next[1].at))}` : '';
+    if (r.liveMin === 0) return `<div class="eta soon"><div class="word">列車進站中</div><div class="sub">${later}</div>${stale}</div>`;
+    if (r.liveMin > 0) {
+      const m = Math.max(0, Math.round(r.liveMin - (now - r.liveAt) / 60e3));
+      return `<div class="eta${m <= 3 ? ' soon' : ''}"><div class="big">${m}<small>分</small></div><div class="sub"><span class="tag">即時</span> ${next[0] ? esc(next[0].info) : ''}</div>${stale}</div>`;
+    }
+    if (!next.length) return `<div class="eta dim"><div class="word">今日已收班</div></div>`;
+    const sec = Math.round((next[0].at - now) / 1000);
+    const late = next[0].delay ? `<span class="tag">晚 ${next[0].delay} 分</span> ` : (next[0].delay === 0 ? '<span class="tag ok">準點</span> ' : '');
+    const sub = `${late}${esc(next[0].info)}`;
+    if (sec < 60) return `<div class="eta soon"><div class="word">即將發車</div><div class="sub">${sub}</div>${stale}</div>`;
+    const min = Math.floor(sec / 60);
+    const big = min >= 100 ? `<div class="big">${hhmm(new Date(next[0].at))}</div>` : `<div class="big">${min}<small>分</small></div>`;
+    return `<div class="eta${min <= 3 ? ' soon' : ''}">${big}<div class="sub">${sub}</div>${later ? `<div class="sub">${later}</div>` : ''}${stale}</div>`;
+  }
+  if (r.kind === 'bike') {
+    const eb = r.ebike ? `（電輔 ${r.ebike}）` : '';
+    return `<div class="eta${r.rent === 0 ? ' dim' : ''}"><div class="big"><small>可借</small>${r.rent}</div><div class="sub">可還 ${r.ret} 位${eb}</div>${stale}</div>`;
+  }
+  if (r.kind === 'headway') {
+    const v = r.min === r.max ? r.min : `${r.min}–${r.max}`;
+    return `<div class="eta"><div class="big"><small>每</small>${v}<small>分</small></div><div class="sub">${esc(r.sub)}</div>${stale}</div>`;
+  }
+  return `<div class="eta${r.dim ? ' dim' : ''}"><div class="word">${esc(r.word)}</div>${r.sub ? `<div class="sub">${esc(r.sub)}</div>` : ''}${stale}</div>`;
+}
+const shortErr = m => m.length > 18 ? m.slice(0, 18) + '…' : m;
+
+function itemHtml(it) {
+  const stop = it.type === 'bus' ? it.stopName : it.stationName;
+  return `<li class="item" data-id="${esc(it.id)}" draggable="${editing}">
+    <span class="grip" title="拖曳排序">⠿</span>
+    <div class="badge">${badgeHtml(it)}</div>
+    <div class="where">
+      ${it.nick ? `<div class="nick">${esc(it.nick)}</div>` : ''}
+      <div class="stop" title="${esc(stop)}">${esc(stop)}</div>
+      <div class="toward">${esc(it.toward || '')}</div>
+    </div>
+    ${etaHtml(it)}
+    <div class="edit-tools">
+      <button type="button" data-act="up" title="往上">↑</button>
+      <button type="button" data-act="down" title="往下">↓</button>
+      <button type="button" data-act="hide" title="${it.hidden ? '移回主清單' : '收合到下方'}">${it.hidden ? '顯示' : '收合'}</button>
+      ${tabs.length > 1 ? `<select data-move="${esc(it.id)}" title="移到別的分頁"><option value="">移到…</option>${tabs.filter(t => t.id !== it.tab).map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}</select>` : ''}
+      <button type="button" data-act="del" title="刪除">✕</button>
+    </div>
+  </li>`;
+}
+
+function render() {
+  renderTabs();
+  const mine = items.filter(inTab);
+  const shown = mine.filter(i => !i.hidden), folded = mine.filter(i => i.hidden);
+  $('#list').innerHTML = shown.map(itemHtml).join('');
+  $('#listMore').innerHTML = folded.map(itemHtml).join('');
+  $('#more').hidden = !folded.length;
+  $('#moreCount').textContent = folded.length ? `${folded.length} 項` : '';
+  $('#empty').hidden = mine.length > 0;
+  renderSynced();
+}
+
+function renderSynced() {
+  const el = $('#synced');
+  if (lastError) { el.textContent = '⚠ ' + lastError; el.title = lastError; el.className = 'synced err'; return; }
+  el.className = 'synced'; el.title = '';
+  if (!lastSync) { el.textContent = syncing ? '更新中…' : ''; return; }
+  const s = Math.round((Date.now() - lastSync) / 1000);
+  el.textContent = `更新於 ${hhmm(new Date(lastSync))}（${s < 5 ? '剛剛' : s < 60 ? s + ' 秒前' : Math.floor(s / 60) + ' 分前'}）`;
+}
+
+function tick() {
+  const d = new Date();
+  $('#clock').textContent = hhmm(d);
+  $('#today').textContent = `${d.getMonth() + 1}月${d.getDate()}日 週${'日一二三四五六'[d.getDay()]}`;
+  if (!editing) {
+    // 只更新倒數，不重畫整個清單
+    for (const li of document.querySelectorAll('.item')) {
+      const it = items.find(i => i.id === li.dataset.id);
+      if (!it) continue;
+      const old = li.querySelector('.eta');
+      const tmp = document.createElement('div'); tmp.innerHTML = etaHtml(it);
+      if (old && old.outerHTML !== tmp.firstElementChild.outerHTML) old.replaceWith(tmp.firstElementChild);
+    }
+  }
+  renderSynced();
+  const every = Number(cfg.refresh) * 1000;
+  if (every && hasKey() && !document.hidden && !syncing && items.length && Date.now() - lastAttempt >= every) refresh();
+}
+
+function showBanner(html, isHtml) {
+  const b = $('#banner');
+  if (!html) { b.hidden = true; return; }
+  b.hidden = false;
+  if (isHtml) b.innerHTML = html; else b.textContent = html;
+}
+function keyBanner() {
+  if (hasKey()) { showBanner(''); return; }
+  showBanner('還沒設定 TDX 金鑰：免金鑰每天只能查 20 次，所以不會自動更新。<button type="button" data-act="settings">去設定</button>', true);
+}
+
+/* ── 清單操作 ─────────────────────── */
+document.addEventListener('click', e => {
+  const btn = e.target.closest('[data-act]');
+  if (!btn) return;
+  const act = btn.dataset.act;
+  if (act === 'add') return openAdd();
+  if (act === 'settings') return openSettings();
+  const li = btn.closest('.item'); if (!li) return;
+  const idx = items.findIndex(i => i.id === li.dataset.id); if (idx < 0) return;
+  const it = items[idx];
+  if (act === 'del') {
+    if (!confirm(`刪除「${it.type === 'bus' ? it.route + ' ' + it.stopName : it.stationName}」？`)) return;
+    items.splice(idx, 1);
+  } else if (act === 'hide') {
+    it.hidden = !it.hidden;
+  } else if (act === 'up' || act === 'down') {
+    // 只在同一區（主清單／收合）裡移動
+    const same = items.map((x, i) => [x, i]).filter(([x]) => x.tab === it.tab && !!x.hidden === !!it.hidden).map(([, i]) => i);
+    const p = same.indexOf(idx), q = act === 'up' ? p - 1 : p + 1;
+    if (q < 0 || q >= same.length) return;
+    [items[idx], items[same[q]]] = [items[same[q]], items[idx]];
+  }
+  saveItems(); render();
+});
+
+// 拖曳排序
+let dragId = null;
+document.addEventListener('dragstart', e => {
+  const li = e.target.closest?.('.item'); if (!li || !editing) return;
+  dragId = li.dataset.id; li.classList.add('dragging');
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', dragId);
+});
+document.addEventListener('dragover', e => {
+  const li = e.target.closest?.('.item'); if (!li || !dragId) return;
+  e.preventDefault();
+  document.querySelectorAll('.drop-before').forEach(x => x.classList.remove('drop-before'));
+  li.classList.add('drop-before');
+});
+document.addEventListener('drop', e => {
+  const li = e.target.closest?.('.item'); if (!li || !dragId) return;
+  e.preventDefault();
+  const from = items.findIndex(i => i.id === dragId);
+  const [moved] = items.splice(from, 1);
+  const target = items.findIndex(i => i.id === li.dataset.id);
+  moved.hidden = !!items[target]?.hidden;
+  if (items[target]) moved.tab = items[target].tab;
+  items.splice(target < 0 ? items.length : target, 0, moved);
+  saveItems(); render();
+});
+document.addEventListener('dragend', () => {
+  dragId = null;
+  document.querySelectorAll('.dragging,.drop-before').forEach(x => x.classList.remove('dragging', 'drop-before'));
+  render();
+});
+
+$('#btnEdit').onclick = () => {
+  editing = !editing;
+  document.body.classList.toggle('editing', editing);
+  $('#btnEdit').textContent = editing ? '完成' : '編輯';
+  $('#btnEdit').classList.toggle('on', editing);
+  render();
+};
+$('#btnRefresh').onclick = () => refresh(true);
+$('#btnSettings').onclick = () => openSettings();
+$('#more').addEventListener('toggle', () => { if ($('#more').open) refresh(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && hasKey() && Number(cfg.refresh) && Date.now() - lastAttempt > 15e3) refresh();
+});
+document.addEventListener('keydown', e => {
+  if (e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) && !document.querySelector('dialog[open]')) refresh(true);
+});
+
+/* ── 新增 ─────────────────────────── */
+let addKind = 'bus', busData = null;
+const addMsg = (m, err) => { const el = $('#addMsg'); el.textContent = m || ''; el.classList.toggle('err', !!err); };
+const show = (el, on) => { (el.closest('.field') || el).hidden = !on; };
+
+$('#busArea').innerHTML = BUS_AREAS.map(a => `<option value="${a[0]}">${esc(a[1])}</option>`).join('');
+$('#metroSys').innerHTML = Object.entries(METRO).map(([k, v]) => `<option value="${k}">${esc(v.name)}</option>`).join('');
+$('#bikeCity').innerHTML = BIKE_CITIES.map(c => `<option value="${c[0]}">${esc(c[1])}</option>`).join('');
+
+function openAdd() {
+  if (editing) $('#btnEdit').click();
+  $('#addNick').value = ''; addMsg('');
+  setKind(addKind);
+  $('#dlgAdd').showModal();
+}
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => setKind(b.dataset.kind));
+
+function setKind(k) {
+  addKind = k;
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.kind === k));
+  document.querySelectorAll('[data-pane]').forEach(p => p.hidden = p.dataset.pane !== k);
+  addMsg('');
+  if (k === 'bus') renderChips();
+  if (pickers[k]) pickers[k].load();
+  updateAddOk();
+}
+
+/* 公車 */
+function renderChips() {
+  const area = $('#busArea').value;
+  $('#busChips').innerHTML = (QUICK_ROUTES[area] || []).map(r => `<button type="button" data-route="${r}">${r}</button>`).join('');
+}
+$('#busChips').onclick = e => { const b = e.target.closest('[data-route]'); if (b) { $('#busRoute').value = b.dataset.route; queryBus(); } };
+$('#busArea').onchange = () => { renderChips(); resetBus(); };
+$('#busRoute').addEventListener('input', resetBus);
+$('#busRoute').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); queryBus(); } });
+$('#busQuery').onclick = queryBus;
+
+function resetBus() { busData = null; show($('#busDir'), false); show($('#busStop'), false); $('#busOnlySub').closest('label').hidden = true; updateAddOk(); }
+
+async function queryBus() {
+  const area = $('#busArea').value, typed = $('#busRoute').value.trim().toUpperCase();
+  if (!typed) return;
+  resetBus(); addMsg('查詢路線中…');
+  try {
+    let route = typed, data = await busStopsOfRoute(area, typed), want = '';
+    // 2088A、1579B 這種是主路線底下的副線：查主路線，只留那條副線
+    const base = typed.replace(/[^0-9]+$/, '');
+    if (!data.length && base && base !== typed) {
+      const all = await busStopsOfRoute(area, base);
+      const subs = all.filter(x => x.subName.toUpperCase() === typed);
+      if (subs.length) { route = base; data = subs; want = typed; }
+    }
+    if (!data.length) { addMsg(`找不到「${typed}」，換個地區試試（國道客運請選「公路客運」）`, true); return; }
+    busData = { area, route, subs: data, want };
+    const labels = data.map(s => `往 ${s.stops[s.stops.length - 1]?.name || ''}${s.subName !== route ? `（${s.subName}）` : ''}`);
+    $('#busDir').innerHTML = data.map((s, i) => {
+      let label = labels[i];
+      if (labels.filter(l => l === label).length > 1) label += `（${s.stops[0]?.name || ''} 發車，${s.stops.length} 站）`;
+      return `<option value="${i}">${esc(label)}</option>`;
+    }).join('');
+    show($('#busDir'), true);
+    $('#busOnlySub').checked = !!busData.want;
+    fillBusStops(); updateOnlySub();
+    addMsg('');
+  } catch (e) { addMsg(e.message, true); }
+}
+$('#busDir').onchange = () => { fillBusStops(); updateOnlySub(); };
+function updateOnlySub() {
+  const box = $('#busOnlySub'); const s = busData?.subs[$('#busDir').value];
+  const on = !!(s && s.subName !== busData.route);
+  box.closest('label').hidden = !on;
+  if (on) { $('#busOnlySubName').textContent = s.subName; box.checked = !!busData.want || box.checked; }
+}
+$('#busStopFilter').addEventListener('input', fillBusStops);
+function fillBusStops() {
+  if (!busData) return;
+  const s = busData.subs[$('#busDir').value];
+  const f = $('#busStopFilter').value.trim();
+  $('#busStop').innerHTML = s.stops.map((x, i) => [x, i]).filter(([x]) => !f || x.name.includes(f))
+    .map(([x, i]) => `<option value="${i}">${i + 1}. ${esc(x.name)}</option>`).join('');
+  show($('#busStop'), true);
+  updateAddOk();
+}
+$('#busStop').onchange = updateAddOk;
+
+/* 車站類（捷運、台鐵、高鐵、YouBike）共用的「篩選＋清單」選擇器 */
+function makePicker({ prefix, source, showId = true, onPick }) {
+  const filter = $(`#${prefix}Filter`), sel = $(`#${prefix}Station`);
+  const p = { list: null, key: null, dirs: null };
+  const fill = () => {
+    const f = (filter?.value || '').trim().toLowerCase();
+    sel.innerHTML = (p.list || []).filter(s => !f || s.name.toLowerCase().includes(f) || s.id.toLowerCase().startsWith(f))
+      .slice(0, 400).map(s => `<option value="${esc(s.id)}">${showId ? esc(s.id) + '　' : ''}${esc(s.name)}</option>`).join('');
+  };
+  p.load = async () => {
+    const [key, fn] = source();
+    if (p.key === key && p.list) return fill();
+    p.list = null; p.key = key; p.dirs = null; sel.innerHTML = ''; onPick && onPick(null, p);
+    addMsg('載入車站中…');
+    try { const list = await fn(); if (p.key !== key) return; p.list = list; addMsg(''); fill(); }
+    catch (e) { addMsg(e.message, true); }
+  };
+  p.station = () => (p.list || []).find(s => s.id === sel.value);
+  filter && filter.addEventListener('input', fill);
+  sel.addEventListener('change', async () => { p.dirs = null; updateAddOk(); if (onPick) { await onPick(p.station(), p); updateAddOk(); } });
+  return p;
+}
+
+// 從時刻表整理出「方向」選項
+async function metroDirs(st, p) {
+  const sys = $('#metroSys').value;
+  show($('#metroDir'), false);
+  if (!st) return;
+  if (METRO[sys].headway) {
+    p.dirs = [{ line: 'G', dir: 0, label: '往 高鐵臺中站' }, { line: 'G', dir: 1, label: '往 北屯總站' }];
+  } else {
+    addMsg('載入方向中…');
+    try {
+      const tts = await metroTimetable(sys, st.id);
+      const groups = {};
+      for (const t of tts) {
+        const g = groups[t.line + '|' + t.dir] ||= { line: t.line, dir: t.dir, dests: [] };
+        if (t.dest && !g.dests.includes(t.dest)) g.dests.push(t.dest);
+      }
+      p.dirs = Object.values(groups).map(g => ({ ...g, label: `${lineInfo(sys, g.line)[0]} 往 ${g.dests.join('／')}` }));
+      if (!p.dirs.length) p.dirs = [{ line: '', dir: -1, dests: [], label: '所有方向（這站沒有時刻表，只顯示即時資料）' }];
+      addMsg('');
+    } catch (e) { addMsg(e.message, true); return; }
+  }
+  $('#metroDir').innerHTML = p.dirs.map((d, i) => `<option value="${i}">${esc(d.label)}</option>`).join('');
+  show($('#metroDir'), true);
+}
+async function traDirs(st, p) {
+  show($('#traDir'), false);
+  if (!st) return;
+  addMsg('載入方向中…');
+  try {
+    const tt = await traTimetable(st.id);
+    const groups = {};
+    for (const t of tt) { const g = groups[t.dir] ||= { dir: t.dir, n: {} }; g.n[t.dest] = (g.n[t.dest] || 0) + 1; }
+    p.dirs = Object.values(groups).map(g => {
+      const top = Object.entries(g.n).sort((a, b) => b[1] - a[1]).slice(0, 3).map(x => x[0]);
+      return { dir: g.dir, label: `${g.dir === 0 ? '順行' : '逆行'}（往 ${top.join('、')}…）`, short: `往 ${top.slice(0, 2).join('、')}方向` };
+    });
+    if (!p.dirs.length) { addMsg('這站今天沒有班次資料', true); return; }
+    p.dirs.push({ dir: -1, label: '兩個方向都顯示', short: '雙向' });
+    $('#traDir').innerHTML = p.dirs.map((d, i) => `<option value="${i}">${esc(d.label)}</option>`).join('');
+    show($('#traDir'), true); addMsg('');
+  } catch (e) { addMsg(e.message, true); }
+}
+
+const pickers = {
+  metro: makePicker({ prefix: 'metro', source: () => { const s = $('#metroSys').value; return [s, () => metroStations(s)]; }, onPick: metroDirs }),
+  tra: makePicker({ prefix: 'tra', source: () => ['tra', traStations], showId: false, onPick: traDirs }),
+  thsr: makePicker({ prefix: 'thsr', source: () => ['thsr', thsrStations], showId: false }),
+  bike: makePicker({ prefix: 'bike', source: () => { const c = $('#bikeCity').value; return [c, () => bikeStations(c)]; }, showId: false }),
+};
+$('#metroSys').onchange = () => {
+  $('#metroFilter').value = '';
+  $('#metroNote').hidden = !METRO[$('#metroSys').value].headway;
+  pickers.metro.load(); updateAddOk();
+};
+$('#bikeCity').onchange = () => { $('#bikeFilter').value = ''; pickers.bike.load(); updateAddOk(); };
+
+function updateAddOk() {
+  let ok = false;
+  if (addKind === 'bus') ok = !!(busData && $('#busStop').value !== '' && !$('#busStop').closest('.field').hidden);
+  else if (addKind === 'metro' || addKind === 'tra') ok = !!(pickers[addKind].station() && pickers[addKind].dirs);
+  else if (pickers[addKind]) ok = !!pickers[addKind].station();
+  $('#addOk').disabled = !ok;
+}
+
+$('#addOk').onclick = () => {
+  const id = newId();
+  const nick = $('#addNick').value.trim();
+  let it;
+  if (addKind === 'bus') {
+    const s = busData.subs[$('#busDir').value], stop = s.stops[$('#busStop').value];
+    it = { id, type: 'bus', area: busData.area, route: busData.route, dir: s.dir, sub: s.sub, stopUID: stop.uid,
+      stopName: stop.name, toward: `往 ${s.stops[s.stops.length - 1]?.name || ''}` };
+    if (s.subName !== busData.route && $('#busOnlySub').checked) it.only = s.subName;
+  } else if (addKind === 'metro') {
+    const p = pickers.metro, st = p.station(), d = p.dirs[$('#metroDir').value], sys = $('#metroSys').value;
+    it = { id, type: 'metro', sys, stationID: st.id, stationName: st.name, line: d.line, dir: d.dir, dests: d.dests || [],
+      toward: METRO[sys].headway ? `綠線 ${d.label}` : d.label };
+  } else if (addKind === 'tra') {
+    const p = pickers.tra, st = p.station(), d = p.dirs[$('#traDir').value];
+    it = { id, type: 'tra', stationID: st.id, stationName: st.name, dir: d.dir, toward: d.short };
+  } else if (addKind === 'thsr') {
+    const st = pickers.thsr.station(), dir = Number($('#thsrDir').value);
+    it = { id, type: 'thsr', stationID: st.id, stationName: st.name, dir, toward: dir === 0 ? '南下' : '北上' };
+  } else if (addKind === 'bike') {
+    const st = pickers.bike.station();
+    it = { id, type: 'bike', city: $('#bikeCity').value, stationID: st.id, stationName: st.name, toward: 'YouBike 站' };
+  }
+  if (!it) return;
+  if (nick) it.nick = nick;
+  it.tab = curTab;
+  items.push(it); saveItems();
+  $('#dlgAdd').close();
+  render();
+  refresh();
+};
+
+/* ── 設定 ─────────────────────────── */
+const setMsg = (m, err) => { const el = $('#setMsg'); el.textContent = m || ''; el.classList.toggle('err', !!err); };
+function openSettings() {
+  $('#cfgId').value = cfg.clientId; $('#cfgSecret').value = cfg.clientSecret;
+  $('#cfgRefresh').value = String(cfg.refresh);
+  $('#cfgBackup').value = JSON.stringify({ tabs, items });
+  setMsg('');
+  $('#dlgSettings').showModal();
+}
+function readCfgForm() {
+  return { clientId: $('#cfgId').value.trim(), clientSecret: $('#cfgSecret').value.trim(), refresh: Number($('#cfgRefresh').value) };
+}
+$('#cfgTest').onclick = async () => {
+  const prev = cfg; cfg = readCfgForm();
+  if (!hasKey()) { cfg = prev; return setMsg('請先填 Client Id 和 Client Secret', true); }
+  setMsg('測試中…');
+  try { await getToken(true); setMsg('金鑰可以用 ✓'); } catch (e) { setMsg(e.message, true); } finally { cfg = prev; }
+};
+$('#cfgSave').onclick = () => {
+  const n = readCfgForm();
+  if (n.clientId !== cfg.clientId || n.clientSecret !== cfg.clientSecret) store.del('token');
+  cfg = n; store.set('cfg', cfg);
+  $('#dlgSettings').close();
+  keyBanner(); lastError = ''; refresh();
+};
+$('#cfgCopy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('#cfgBackup').value); setMsg('已複製'); }
+  catch { $('#cfgBackup').select(); setMsg('請按 Ctrl+C 複製'); }
+};
+$('#cfgWidget').onclick = async () => {
+  try {
+    const r = await fetch('widget/NextBus.js', { cache: 'no-store' });
+    if (!r.ok) throw 0;
+    await navigator.clipboard.writeText(await r.text());
+    setMsg('已複製，打開 Scriptable 貼上');
+  } catch { setMsg('請在手機上用網頁版（xu0903.github.io/nextbus）按這個按鈕', true); }
+};
+$('#cfgImport').onclick = () => {
+  try {
+    let v = JSON.parse($('#cfgBackup').value), t = null;
+    if (v && !Array.isArray(v)) { t = v.tabs; v = v.items; }
+    if (!Array.isArray(v) || v.some(x => !x || !x.id || !['bus', 'metro', 'trtc', 'tmrt', 'tra', 'thsr', 'bike'].includes(x.type))) throw 0;
+    if (t && (!Array.isArray(t) || !t.length || t.some(x => !x || !x.id))) throw 0;
+    if (!confirm(`用匯入的 ${t ? t.length + ' 個分頁、' : ''}${v.length} 個項目取代現在的清單？`)) return;
+    if (t) tabs = t;
+    for (const it of v) if (!tabs.some(x => x.id === it.tab)) it.tab = tabs[0].id;
+    if (!tabs.some(x => x.id === curTab)) curTab = tabs[0].id;
+    for (const it of v) {
+      if (it.type === 'trtc') { it.type = 'metro'; it.sys = 'TRTC'; }
+      if (it.type === 'tmrt') { it.type = 'metro'; it.sys = 'TMRT'; it.line = 'G'; }
+    }
+    items = v; saveTabs(); saveItems(); render(); refresh(); setMsg(`已匯入 ${v.length} 項`);
+  } catch { setMsg('格式不對，請貼上完整的備份文字', true); }
+};
+
+/* ── 分頁 ─────────────────────────── */
+function renderTabs() {
+  const cur = tabs.find(t => t.id === curTab);
+  $('#tabbar').innerHTML = tabs.map(t => {
+    const n = items.filter(i => i.tab === t.id && !i.hidden).length;
+    return `<button type="button" role="tab" data-tab="${esc(t.id)}" aria-selected="${t.id === curTab}" class="${t.id === curTab ? 'on' : ''}">${esc(t.name)}<sup>${n}</sup></button>`;
+  }).join('') + `<button type="button" class="tab-add" data-tabact="new" title="新增分頁">＋</button>`;
+  $('#tabTools').innerHTML = cur ? `<span class="label">分頁「${esc(cur.name)}」</span>
+    <button type="button" data-tabact="left" title="往左移">←</button>
+    <button type="button" data-tabact="right" title="往右移">→</button>
+    <button type="button" data-tabact="rename">改名</button>
+    <button type="button" data-tabact="delete" ${tabs.length < 2 ? 'disabled' : ''}>刪除分頁</button>` : '';
+}
+function switchTab(id) {
+  if (id === curTab) return;
+  curTab = id; saveTabs();
+  $('#more').open = false;
+  render(); refresh();
+}
+$('#tabbar').addEventListener('click', e => {
+  const b = e.target.closest('[data-tab]'); if (b) switchTab(b.dataset.tab);
+});
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-tabact]'); if (!b) return;
+  const act = b.dataset.tabact, i = tabs.findIndex(t => t.id === curTab), cur = tabs[i];
+  if (act === 'new') {
+    const name = (prompt('新分頁的名稱（例如 基隆、台中、台北）') || '').trim().slice(0, 12);
+    if (!name) return;
+    const t = { id: newId(), name }; tabs.push(t); curTab = t.id;
+    saveTabs(); render();
+    if (!editing) $('#btnEdit').click();
+    return;
+  }
+  if (!cur) return;
+  if (act === 'rename') {
+    const name = (prompt('分頁名稱', cur.name) || '').trim().slice(0, 12);
+    if (name) cur.name = name;
+  } else if (act === 'left' || act === 'right') {
+    const j = act === 'left' ? i - 1 : i + 1;
+    if (j < 0 || j >= tabs.length) return;
+    [tabs[i], tabs[j]] = [tabs[j], tabs[i]];
+  } else if (act === 'delete') {
+    if (tabs.length < 2) return;
+    const n = items.filter(x => x.tab === cur.id).length;
+    if (!confirm(`刪除分頁「${cur.name}」${n ? `和裡面的 ${n} 個項目` : ''}？`)) return;
+    items = items.filter(x => x.tab !== cur.id); saveItems();
+    tabs.splice(i, 1); curTab = tabs[Math.max(0, i - 1)].id;
+  }
+  saveTabs(); render();
+});
+// 把項目移到別的分頁
+document.addEventListener('change', e => {
+  const sel = e.target.closest('select[data-move]'); if (!sel || !sel.value) return;
+  const it = items.find(x => x.id === sel.dataset.move); if (!it) return;
+  it.tab = sel.value;
+  // 放到那個分頁的最後面
+  items = items.filter(x => x !== it); items.push(it);
+  saveItems(); render();
+});
+// 手機：左右滑動切換分頁
+let touchX = null, touchY = null;
+$('main').addEventListener('touchstart', e => { if (!editing && e.touches.length === 1) { touchX = e.touches[0].clientX; touchY = e.touches[0].clientY; } }, { passive: true });
+$('main').addEventListener('touchend', e => {
+  if (touchX == null) return;
+  const dx = e.changedTouches[0].clientX - touchX, dy = e.changedTouches[0].clientY - touchY;
+  touchX = null;
+  if (Math.abs(dx) < 70 || Math.abs(dy) > Math.abs(dx) * 0.6) return;
+  const i = tabs.findIndex(t => t.id === curTab), j = dx < 0 ? i + 1 : i - 1;
+  if (j >= 0 && j < tabs.length) switchTab(tabs[j].id);
+}, { passive: true });
+
+/* ── 開始 ─────────────────────────── */
+keyBanner();
+render();
+tick();
+setInterval(tick, 1000);
+if (items.length) refresh();
