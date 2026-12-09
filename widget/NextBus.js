@@ -10,7 +10,7 @@
  * 資料：交通部 TDX。金鑰只存在這支手機的 Keychain。
  */
 
-const VERSION = '1.1.0';   // 跟網頁版同一個版本號
+const VERSION = '1.2.0';   // 跟網頁版同一個版本號
 const WEB_URL = 'https://xu0903.github.io/nextbus/';   // 點小工具會打開網頁版（沒架好也沒關係）
 const API = 'https://tdx.transportdata.tw/api/basic';
 const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
@@ -69,32 +69,61 @@ async function getToken(force) {
   kc.set(K.token, { id, access: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 });
   return j.access_token;
 }
-// TDX 每秒最多查幾次有限制：所有查詢排隊，一次一個、間隔 300 毫秒
-let lastCall = 0, queue = Promise.resolve();
+// TDX 每秒最多查幾次有限制。主畫面上好幾個小工具常常同時更新，
+// 所以除了自己排隊，還用一個共用檔案記「上一次查詢的時間」，讓各個小工具彼此錯開。
+const GAP = 400;
+const T0 = Date.now();   // 小工具大約只有 30 秒可以跑，超過 15 秒就不再重試，改用上次的資料
+const paceFile = fm.joinPath(cacheDir, 'lastcall.txt');
+let queue = Promise.resolve();
 const sleep = ms => new Promise(r => Timer.schedule(ms, false, r));
 function api(path, params = {}) {
   const run = queue.then(() => apiNow(path, params));
   queue = run.catch(() => { });
   return run;
 }
+async function pace() {
+  for (let i = 0; i < 40; i++) {
+    let last = 0; try { last = Number(fm.readString(paceFile)) || 0; } catch (e) { }
+    const wait = last + GAP - Date.now();
+    if (wait <= 0) { fm.writeString(paceFile, String(Date.now())); return; }
+    await sleep(wait + Math.floor(Math.random() * 120));   // 加一點亂數，避免兩個小工具又同時醒來
+  }
+}
 async function apiNow(path, params) {
   const q = Object.entries({ ...params, $format: 'JSON' }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
   let refreshed = false;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const wait = lastCall + 300 - Date.now();
-    if (wait > 0) await sleep(wait);
-    lastCall = Date.now();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await pace();
     const token = await getToken(refreshed);
     const r = new Request(`${API}/${path}?${q}`);
     if (token) r.headers = { authorization: 'Bearer ' + token };
     let j; try { j = await r.loadJSON(); } catch (e) { j = null; }
     const st = r.response && r.response.statusCode;
     if (st === 401 && token && !refreshed) { refreshed = true; continue; }
-    if (st === 429) { await sleep(1500 * (attempt + 1)); continue; }   // 太頻繁：等一下再試
+    if (st === 429 && Date.now() - T0 > 15e3) break;
+    if (st === 429) { fm.writeString(paceFile, String(Date.now() + 1000 * (attempt + 1))); await sleep(1000 * (attempt + 1)); continue; }   // 太頻繁：大家都等一下再試
     if (st && st >= 400) throw new Error(`TDX 錯誤 ${st}`);
     return j;
   }
   throw new Error('TDX 太忙，稍後再試');
+}
+
+// 上一次查到的結果：這次查不到時先拿來用，不直接顯示「查詢失敗」
+const goodFile = fm.joinPath(cacheDir, 'lastgood.json');
+function readGood() { try { return JSON.parse(fm.readString(goodFile)); } catch (e) { return {}; } }
+function saveGood(out) {
+  const g = readGood(), now = Date.now();
+  for (const [id, r] of Object.entries(out)) if (!r.failed) g[id] = { t: now, r: { ...r, at: r.at ? r.at.getTime() : null } };
+  for (const id of Object.keys(g)) if (now - g[id].t > 864e5) delete g[id];
+  try { fm.writeString(goodFile, JSON.stringify(g)); } catch (e) { }
+}
+function fallback(id, msg) {
+  const g = readGood()[id], now = Date.now();
+  if (g && now - g.t < 30 * 60e3) {
+    const r = { ...g.r, at: g.r.at ? new Date(g.r.at) : null, stale: true };
+    if (!r.at || r.at.getTime() > now - 60e3) return { ...r, sub: `${hhmm(new Date(g.t))} 的資料` };
+  }
+  return { word: '查詢失敗', sub: msg, failed: true };
 }
 
 /* ── 時間 ─────────────────────────── */
@@ -232,7 +261,7 @@ async function stopResult(it) {
 async function loadResults(list) {
   const out = {}, jobs = [];
   const group = (arr, key) => { const g = {}; for (const it of arr) (g[key(it)] = g[key(it)] || []).push(it); return Object.values(g); };
-  const run = async (arr, fn) => { try { Object.assign(out, await fn(arr)); } catch (e) { for (const it of arr) out[it.id] = { word: '查詢失敗', sub: String(e.message || e).slice(0, 16) }; } };
+  const run = async (arr, fn) => { try { Object.assign(out, await fn(arr)); } catch (e) { for (const it of arr) out[it.id] = fallback(it.id, String(e.message || e).slice(0, 16)); } };
   for (const g of group(list.filter(i => i.type === 'bus'), i => i.area + '|' + i.route)) jobs.push(run(g, busResults));
   for (const g of group(list.filter(i => i.type === 'metro'), i => i.sys)) jobs.push(run(g, metroResults));
   for (const it of list.filter(i => i.type === 'tra')) jobs.push(run([it], async a => ({ [a[0].id]: await traResult(a[0]) })));
@@ -240,6 +269,7 @@ async function loadResults(list) {
   for (const g of group(list.filter(i => i.type === 'bike'), i => i.city)) jobs.push(run(g, bikeResults));
   for (const it of list.filter(i => i.type === 'stop')) jobs.push(run([it], async a => ({ [a[0].id]: await stopResult(a[0]) })));
   await Promise.all(jobs);
+  saveGood(out);
   return out;
 }
 
@@ -441,7 +471,7 @@ async function nearbyItems(max) {
     }
     return out;
   });
-  return clusters.map((c, i) => ({ id: 'n' + i, type: 'stop', groups: c.groups, stationName: c.name,
+  return clusters.map((c, i) => ({ id: 'n:' + c.groups.map(g => g.uids.join(',')).join('|'), type: 'stop', groups: c.groups, stationName: c.name,
     toward: (c.bearing ? c.bearing + '・' : '') + c.routes.join('、'), near: { dist: distM(me, c.pos) } }))
     .sort((a, b) => a.near.dist - b.near.dist).slice(0, max);
 }
@@ -473,6 +503,7 @@ async function makeWidget(famOverride) {
 }
 
 if (config.runsInWidget) {
+  await sleep(Math.floor(Math.random() * 1500));   // 好幾個小工具同時更新時，錯開起跑
   Script.setWidget(await makeWidget());
 } else {
   await setup();
