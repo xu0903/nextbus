@@ -276,3 +276,4 @@ body.nearby .add-row, body.nearby .tab-tools { display: none !important; }
 body.editing .near-row { grid-template-columns: 84px minmax(0, 1fr) auto; }
 body.editing .near-row .eta { display: block; }
 .near-row .grip { display: none !important; }
+.near-row .badge .label { letter-spacing: .08em; white-space: nowrap; }
