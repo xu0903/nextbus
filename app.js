@@ -1,4 +1,13 @@
 'use strict';
+/* 版本：每次更新都要改 VERSION、在 CHANGELOG 最前面加一筆，並同步 index.html 的 ?v= 和小工具的 VERSION */
+const VERSION = '1.1.0';
+const CHANGELOG = [
+  { v: '1.1.0', date: '2026-12-09', notes: [
+    '加上版本號：設定裡看得到，更新後第一次打開會跳出這個通知',
+    '查詢改成排隊送出，被 TDX 擋下（太頻繁）時會自動等一下再重試',
+  ] },
+];
+const FRESH_INSTALL = !localStorage.getItem('bb.items');   // 在寫入清單之前先看
 /* 下一班：公車／客運／捷運／台鐵／高鐵／YouBike 到站看板（資料：交通部 TDX） */
 
 const API = 'https://tdx.transportdata.tw/api/basic';
@@ -1232,6 +1241,25 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+/* ── 版本與更新通知 ─────────────────── */
+function verCmp(a, b) { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; }
+function showNews(since) {
+  const list = CHANGELOG.filter(c => !since || verCmp(c.v, since) > 0);
+  if (!list.length) return;
+  $('#newsVer').textContent = 'v' + VERSION;
+  $('#newsBody').innerHTML = list.map(c => `<section><h3>v${c.v}　${c.date}</h3><ul>${c.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></section>`).join('');
+  $('#dlgNews').showModal();
+}
+function checkVersion() {
+  const seen = localStorage.getItem('bb.ver');
+  localStorage.setItem('bb.ver', VERSION);
+  if (seen === VERSION) return;
+  if (!seen && FRESH_INSTALL) return;   // 全新安裝不用跳通知
+  showNews(seen);
+}
+$('#cfgVer').innerHTML = `版本 v${VERSION}・<a href="#" id="cfgNews">更新紀錄</a>`;
+$('#cfgNews').onclick = e => { e.preventDefault(); $('#dlgSettings').close(); showNews(null); };
+
 /* ── 開始 ─────────────────────────── */
 keyBanner();
 if (cfg.start === 'nearby' && nearOn()) curTab = NEAR;
@@ -1242,3 +1270,4 @@ setInterval(tick, 1000);
 refresh();
 autoTab(true);
 setTimeout(backfillPos, 4000);
+checkVersion();

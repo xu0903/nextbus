@@ -15,7 +15,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600&family=Noto+Serif+TC:wght@600;700&family=Playfair+Display:wght@700&display=swap">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=1.1.0">
 </head>
 <body>
 <header>
@@ -174,6 +174,7 @@
     <div class="sheet-head">
       <span class="label">Settings</span>
       <h2>設定</h2>
+      <span class="ver" id="cfgVer"></span>
     </div>
     <p class="note">到 <a href="https://tdx.transportdata.tw/register" target="_blank" rel="noopener">TDX 註冊會員</a>（免費），登入後在「會員中心 → 資料服務 → API 金鑰」可以看到 Client Id 和 Client Secret。金鑰只存在這台電腦的瀏覽器裡。</p>
     <label class="field"><span class="label">Client Id</span>
@@ -219,6 +220,17 @@
   </form>
 </dialog>
 
-<script src="app.js"></script>
+<dialog id="dlgNews">
+  <form method="dialog" class="sheet">
+    <div class="sheet-head">
+      <span class="label">What's new</span>
+      <h2>已更新到 <span id="newsVer"></span></h2>
+    </div>
+    <div id="newsBody" class="news"></div>
+    <div class="actions"><button value="ok" class="primary">知道了</button></div>
+  </form>
+</dialog>
+
+<script src="app.js?v=1.1.0"></script>
 </body>
 </html>

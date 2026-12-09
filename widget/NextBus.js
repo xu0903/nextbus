@@ -10,6 +10,7 @@
  * 資料：交通部 TDX。金鑰只存在這支手機的 Keychain。
  */
 
+const VERSION = '1.1.0';   // 跟網頁版同一個版本號
 const WEB_URL = 'https://xu0903.github.io/nextbus/';   // 點小工具會打開網頁版（沒架好也沒關係）
 const API = 'https://tdx.transportdata.tw/api/basic';
 const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
@@ -330,7 +331,7 @@ function buildWidget(tabName, list, res, err) {
 async function setup() {
   const data = kc.get(K.list, null);
   const a = new Alert();
-  a.title = '下一班 小工具';
+  a.title = `下一班 小工具 v${VERSION}`;
   a.message = `金鑰：${kc.get(K.id, '') ? '已設定' : '還沒設定'}\n清單：${data ? `${data.tabs.length} 個分頁、${data.items.length} 個項目` : '還沒匯入'}`;
   a.addAction('設定 TDX 金鑰');
   a.addAction('匯入清單（先在網頁版／電腦版複製備份）');

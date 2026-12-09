@@ -277,3 +277,9 @@ body.editing .near-row { grid-template-columns: 84px minmax(0, 1fr) auto; }
 body.editing .near-row .eta { display: block; }
 .near-row .grip { display: none !important; }
 .near-row .badge .label { letter-spacing: .08em; white-space: nowrap; }
+
+.ver { font-size: 12px; color: var(--muted, #6b6e5c); letter-spacing: .04em; }
+.ver a { color: inherit; }
+.news { display: grid; gap: 10px; max-height: 55vh; overflow: auto; }
+.news h3 { margin: 0; font-size: 13px; letter-spacing: .06em; }
+.news ul { margin: 4px 0 0; padding-left: 18px; font-size: 14px; line-height: 1.5; }
