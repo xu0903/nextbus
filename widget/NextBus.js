@@ -6,7 +6,7 @@
  * 下一班 — iPhone 主畫面小工具（Scriptable）
  *
  * 第一次在 Scriptable 裡按 ▶︎ 執行：設定 TDX 金鑰、匯入清單。
- * 小工具的「Parameter」填分頁名稱（例如 台中），沒填就顯示第一個分頁。
+ * 小工具的「Parameter」：空白＝附近的站牌（GPS）；填分頁名稱（例如 台中）＝那個分頁；填「自動」＝離你最近的分頁。
  * 資料：交通部 TDX。金鑰只存在這支手機的 Keychain。
  */
 
@@ -192,6 +192,29 @@ async function bikeResults(list) {
   return out;
 }
 
+// 站牌：經過的所有路線，最快到的排前面
+async function stopResult(it) {
+  const now = Date.now(), per = {};
+  for (const g of it.groups) {
+    const rows = await api(`v2/Bus/EstimatedTimeOfArrival/${g.area}`, {
+      $filter: g.uids.map(u => `StopUID eq '${u}'`).join(' or '),
+      $select: 'StopUID,RouteName,SubRouteName,EstimateTime,StopStatus,DataTime',
+    });
+    for (const r of rows) {
+      const route = (r.RouteName && r.RouteName.Zh_tw) || '', sub = (r.SubRouteName && r.SubRouteName.Zh_tw) || '';
+      const name = sub && sub.startsWith(route) && sub.length - route.length <= 2 ? sub : route;
+      if (r.EstimateTime == null || !(r.StopStatus === 0 || r.StopStatus == null)) { per[name] = per[name] || null; continue; }
+      const dt = Date.parse(r.DataTime); const base = isNaN(dt) || dt > now ? now : dt;
+      const at = base + r.EstimateTime * 1000;
+      if (at > now - 20e3 && (!per[name] || at < per[name])) per[name] = at;
+    }
+  }
+  const list = Object.entries(per).filter(e => e[1]).sort((a, b) => a[1] - b[1]);
+  if (!list.length) return { word: '暫無車', sub: Object.keys(per).join('、') };
+  const m = at => Math.max(0, Math.floor((at - now) / 60e3));
+  return { at: new Date(list[0][1]), route: list[0][0], sub: list.slice(1, 4).map(e => `${e[0]} ${m(e[1])}分`).join('・') };
+}
+
 async function loadResults(list) {
   const out = {}, jobs = [];
   const group = (arr, key) => { const g = {}; for (const it of arr) (g[key(it)] = g[key(it)] || []).push(it); return Object.values(g); };
@@ -201,17 +224,20 @@ async function loadResults(list) {
   for (const it of list.filter(i => i.type === 'tra')) jobs.push(run([it], async a => ({ [a[0].id]: await traResult(a[0]) })));
   for (const it of list.filter(i => i.type === 'thsr')) jobs.push(run([it], async a => ({ [a[0].id]: await thsrResult(a[0]) })));
   for (const g of group(list.filter(i => i.type === 'bike'), i => i.city)) jobs.push(run(g, bikeResults));
+  for (const it of list.filter(i => i.type === 'stop')) jobs.push(run([it], async a => ({ [a[0].id]: await stopResult(a[0]) })));
   await Promise.all(jobs);
   return out;
 }
 
 /* ── 小工具畫面 ─────────────────────── */
 function badgeOf(it) {
+  if (it.near) return { t: it.near.dist < 1000 ? `${Math.round(it.near.dist)}m` : `${(it.near.dist / 1000).toFixed(1)}km`, s: `走 ${Math.max(1, Math.round(it.near.dist / 75))} 分` };
   if (it.type === 'bus') return { t: it.only || it.route, s: AREA[it.area] || '公車' };
   if (it.type === 'metro') return { t: it.stationID, s: METRO_SHORT[it.sys] || it.sys, color: LINE_COLOR[`${it.sys}.${it.line}`] };
   if (it.type === 'tra') return { t: '台鐵', s: 'TRA' };
   if (it.type === 'thsr') return { t: '高鐵', s: 'THSR' };
   if (it.type === 'bike') return { t: 'YB', s: 'YouBike' };
+  if (it.type === 'stop') return { t: '站牌', s: '所有路線' };
   return { t: '', s: '' };
 }
 
@@ -250,13 +276,13 @@ function buildWidget(tabName, list, res, err) {
     const b = badgeOf(it);
     if (!compact) {
       const bs = row.addStack(); bs.layoutVertically(); bs.size = new Size(54, 0);
-      const bt = bs.addText(b.t); bt.font = new Font('Georgia-Bold', b.t.length > 4 ? 13 : 16); bt.textColor = b.color ? new Color(b.color) : C.text; bt.lineLimit = 1; bt.minimumScaleFactor = 0.6;
+      const bt = bs.addText(b.t); bt.font = new Font('Georgia-Bold', b.t.length > 4 ? 13 : 16); bt.textColor = b.color ? new Color(b.color) : C.text; bt.lineLimit = 1;
       const bl = bs.addText(b.s); bl.font = Font.mediumSystemFont(8.5); bl.textColor = C.muted;
       row.addSpacer(6);
     }
     const mid = row.addStack(); mid.layoutVertically();
     const name = mid.addText(compact ? `${b.t} ${it.nick || it.stopName || it.stationName}` : (it.nick ? `${it.nick}・` : '') + (it.stopName || it.stationName));
-    name.font = Font.semiboldSystemFont(compact ? 11 : 13); name.textColor = C.text; name.lineLimit = 1; name.minimumScaleFactor = 0.75;
+    name.font = Font.semiboldSystemFont(compact ? 11 : 13); name.textColor = C.text; name.lineLimit = 1;
     if (!compact) { const tw = mid.addText(it.toward || ''); tw.font = Font.systemFont(10); tw.textColor = C.muted; tw.lineLimit = 1; }
     row.addSpacer();
 
@@ -267,16 +293,18 @@ function buildWidget(tabName, list, res, err) {
       if (mins < 1) { const t = ra.addText('進站中'); t.font = Font.boldSystemFont(compact ? 13 : 15); t.textColor = C.accent; }
       else if (mins >= 90) { const t = ra.addText(hhmm(r.at)); t.font = new Font('Georgia-Bold', compact ? 15 : 18); t.textColor = C.text; }
       else {
-        // 系統會自己倒數（例如「5 分鐘」），不用等小工具更新
-        const t = ra.addDate(r.at); t.applyRelativeStyle(); t.rightAlignText();
-        t.font = new Font('Georgia-Bold', compact ? 14 : 17); t.textColor = mins <= 3 || r.late ? C.accent : C.text;
+        // 大字放「幾點到」：小工具每 5–15 分鐘才更新，時刻不會過期；分鐘數放小字
+        const t = ra.addText(hhmm(r.at)); t.font = new Font('Georgia-Bold', compact ? 15 : 18);
+        t.textColor = mins <= 3 || r.late ? C.accent : C.text;
       }
     } else {
       const t = ra.addText(r.word || ''); t.font = Font.boldSystemFont(compact ? 12 : 14); t.textColor = r.soon ? C.accent : (r.dim ? C.muted : C.text); t.lineLimit = 1;
     }
     if (!compact) {
       const rb = right.addStack(); rb.addSpacer();
-      const sub = (r.at && r.at.getTime() - Date.now() < 90 * 60e3 ? `${hhmm(r.at)} ` : '') + (r.sub || '');
+      const mins = r.at ? Math.floor((r.at.getTime() - Date.now()) / 60e3) : null;
+      const left = mins != null && mins >= 1 && mins < 90 ? `約 ${mins} 分` : '';
+      const sub = r.route ? `${r.route}${left ? ' ' + left : ' 先到'}${r.sub ? '・' + r.sub : ''}` : [left, r.sub].filter(Boolean).join('・');
       const t = rb.addText(sub); t.font = Font.systemFont(9.5); t.textColor = r.late ? C.accent : C.muted; t.lineLimit = 1;
     }
     w.addSpacer(compact ? 3 : 4);
@@ -326,28 +354,104 @@ async function setup() {
           if (it.type === 'tmrt') { it.type = 'metro'; it.sys = 'TMRT'; it.line = 'G'; }
         }
         kc.set(K.list, { tabs, items: v });
-        await notice(`已匯入 ${tabs.length} 個分頁、${v.length} 個項目。\n分頁：${tabs.map(t => t.name).join('、')}`);
+        const noPos = v.filter(x => !x.pos).length;
+        await notice(`已匯入 ${tabs.length} 個分頁、${v.length} 個項目。\n分頁：${tabs.map(t => t.name).join('、')}` +
+          (noPos ? `\n\n有 ${noPos} 個項目還沒有座標，「依位置切分頁」會不準：在網頁版打開一次，等幾秒，再重新複製備份匯入。` : ''));
+        // 先要一次定位權限，小工具才能依位置切分頁
+        try { await Location.current(); } catch (e) { }
       } catch (e) { await notice('剪貼簿裡不是備份文字，請重新複製。'); }
     }
     return setup();
   }
   if (i >= 2 && i <= 4) {
+    try { await Location.current(); } catch (e) { }
     const fam = ['large', 'medium', 'small'][i - 2];
     const w = await makeWidget(fam);
     if (fam === 'large') await w.presentLarge(); else if (fam === 'medium') await w.presentMedium(); else await w.presentSmall();
     return setup();
   }
 }
+function distM(a, b) {
+  const R = 6371e3, r = Math.PI / 180, dLat = (b[0] - a[0]) * r, dLon = (b[1] - a[1]) * r;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+async function nearestTab(data) {
+  if (data.tabs.length < 2 || !data.items.some(i => i.pos)) return null;
+  try {
+    Location.setAccuracyToThreeKilometers();
+    const p = await Location.current();
+    const me = [p.latitude, p.longitude];
+    let best = null, bd = Infinity;
+    for (const it of data.items) if (it.pos) { const d = distM(me, it.pos); if (d < bd) { bd = d; best = it.tab; } }
+    return data.tabs.find(t => t.id === best) || null;
+  } catch (e) { return null; }
+}
+/* ── 附近站牌 ─────────────────────── */
+const BEARING = { E: '東行', W: '西行', S: '南行', N: '北行', SE: '東南行', SW: '西南行', NE: '東北行', NW: '西北行' };
+const CITY_BOX = {
+  Keelung: [25.05, 25.21, 121.62, 121.83], Taipei: [24.96, 25.22, 121.45, 121.67], NewTaipei: [24.67, 25.30, 121.28, 122.01],
+  Taoyuan: [24.59, 25.12, 120.98, 121.47], Hsinchu: [24.71, 24.86, 120.88, 121.03], HsinchuCounty: [24.43, 24.95, 120.90, 121.43],
+  MiaoliCounty: [24.25, 24.75, 120.60, 121.27], Taichung: [23.99, 24.45, 120.46, 121.46], ChanghuaCounty: [23.78, 24.21, 120.23, 120.70],
+  NantouCounty: [23.43, 24.26, 120.60, 121.35], YunlinCounty: [23.49, 23.84, 120.10, 120.73], Chiayi: [23.44, 23.52, 120.40, 120.50],
+  ChiayiCounty: [23.22, 23.65, 120.10, 120.95], Tainan: [22.88, 23.42, 120.02, 120.66], Kaohsiung: [22.46, 23.48, 120.17, 121.05],
+  PingtungCounty: [21.89, 22.88, 120.42, 120.91], YilanCounty: [24.30, 24.99, 121.30, 122.00], HualienCounty: [23.10, 24.40, 121.20, 121.72],
+  TaitungCounty: [21.95, 23.45, 120.73, 121.57], KinmenCounty: [24.38, 24.53, 118.20, 118.50], PenghuCounty: [23.18, 23.80, 119.30, 119.75],
+};
+async function nearbyItems(max) {
+  Location.setAccuracyToHundredMeters();
+  const p = await Location.current();
+  const me = [p.latitude, p.longitude];
+  const clusters = await cached(`near.${me[0].toFixed(3)}.${me[1].toFixed(3)}`, 3, async () => {
+    const areas = Object.entries(CITY_BOX).filter(([, b]) => me[0] >= b[0] && me[0] <= b[1] && me[1] >= b[2] && me[1] <= b[3]).map(([c]) => 'City/' + c);
+    areas.push('InterCity');
+    let all = [];
+    for (const radius of [400, 900]) {
+      const lists = await Promise.all(areas.map(a => api(`v2/Bus/Station/${a}`, {
+        $spatialFilter: `nearby(${me[0]},${me[1]},${radius})`, $select: 'StationUID,StationName,StationPosition,Bearing,Stops',
+      }).then(rows => rows.map(s => ({ area: a, s })), () => [])));
+      all = all.concat(...lists);
+      if (all.some(x => (x.s.Stops || []).length)) break;
+    }
+    const out = [];
+    for (const { area, s } of all) {
+      if (!s.StationPosition || !(s.Stops || []).length) continue;
+      const x = { name: (s.StationName && s.StationName.Zh_tw) || '', pos: [s.StationPosition.PositionLat, s.StationPosition.PositionLon], bearing: BEARING[s.Bearing] || '',
+        uids: [...new Set(s.Stops.map(t => t.StopUID))], routes: s.Stops.map(t => (t.RouteName && t.RouteName.Zh_tw) || '') };
+      const c = out.find(c => distM(c.pos, x.pos) < 60 && (!c.bearing || !x.bearing || c.bearing === x.bearing) && (c.name.slice(0, 2) === x.name.slice(0, 2) || distM(c.pos, x.pos) < 25));
+      if (c) {
+        const g = c.groups.find(g => g.area === area);
+        if (g) g.uids = [...new Set(g.uids.concat(x.uids))]; else c.groups.push({ area, uids: x.uids });
+        c.routes = [...new Set(c.routes.concat(x.routes))];
+      } else out.push({ name: x.name, pos: x.pos, bearing: x.bearing, groups: [{ area, uids: x.uids }], routes: [...new Set(x.routes)] });
+    }
+    return out;
+  });
+  return clusters.map((c, i) => ({ id: 'n' + i, type: 'stop', groups: c.groups, stationName: c.name,
+    toward: (c.bearing ? c.bearing + '・' : '') + c.routes.join('、'), near: { dist: distM(me, c.pos) } }))
+    .sort((a, b) => a.near.dist - b.near.dist).slice(0, max);
+}
+
 async function notice(msg) { const n = new Alert(); n.message = msg; n.addAction('好'); await n.present(); }
 
 async function makeWidget(famOverride) {
   if (famOverride) config.widgetFamily = config.widgetFamily || famOverride;
-  const data = kc.get(K.list, null);
-  if (!data) return buildWidget('', [], {}, '在 Scriptable 執行一次這個腳本，設定金鑰並匯入清單。');
+  const data = kc.get(K.list, null) || { tabs: [], items: [] };
   const want = (args.widgetParameter || '').trim();
-  const tab = data.tabs.find(t => t.name === want) || data.tabs[0];
-  const list = data.items.filter(it => it.tab === tab.id && !it.hidden);
   const max = { small: 3, medium: 3, large: 7, extraLarge: 7 }[config.widgetFamily || famOverride] || 7;
+  // Parameter 空白或「附近」：用 GPS 找最近的站牌
+  if (!want || want === '附近') {
+    if (!kc.get(K.id, '')) return buildWidget('📍 附近', [], {}, '還沒設定 TDX 金鑰：在 Scriptable 執行一次這個腳本。');
+    try {
+      const list = await nearbyItems(max);
+      if (!list.length) return buildWidget('📍 附近', [], {}, '附近 900 公尺內找不到公車站牌。');
+      return buildWidget('📍 附近', list, await loadResults(list), '');
+    } catch (e) { return buildWidget('📍 附近', [], {}, '抓不到位置：請在 iPhone 設定 → Scriptable → 位置，選「使用 App 期間」或「永遠」。'); }
+  }
+  if (!data.tabs.length) return buildWidget('', [], {}, '在 Scriptable 執行一次這個腳本，設定金鑰並匯入清單。');
+  let tab = data.tabs.find(t => t.name === want);
+  if (!tab) tab = (await nearestTab(data)) || data.tabs[0];   // 「自動」或找不到名稱：依目前位置選最近的分頁
+  const list = data.items.filter(it => it.tab === tab.id && !it.hidden);
   let res = {}, err = '';
   if (!kc.get(K.id, '')) err = '還沒設定 TDX 金鑰：在 Scriptable 執行一次這個腳本。';
   else { try { res = await loadResults(list.slice(0, max)); } catch (e) { err = '更新失敗：' + e.message; } }

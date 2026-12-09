@@ -66,7 +66,10 @@ try {
   }
 } catch { }
 
-let cfg = Object.assign({ clientId: '', clientSecret: '', refresh: 30 }, store.get('cfg', {}));
+let cfg = Object.assign({ clientId: '', clientSecret: '', refresh: 30, autoTab: true, nearby: true, start: 'nearby' }, store.get('cfg', {}));
+const NEAR = '__near';   // 「附近」分頁（依 GPS 自動找最近的站牌）
+const nearOn = () => cfg.nearby !== false;
+const tabList = () => (nearOn() ? [{ id: NEAR, name: '📍 附近' }] : []).concat(tabs);
 let items = store.get('items', []);
 // 舊版的捷運項目換成新格式
 for (const it of items) {
@@ -86,7 +89,7 @@ if (!Array.isArray(tabs) || !tabs.length) {
   curTab = kl.id;
   saveTabs();
 }
-if (!tabs.some(t => t.id === curTab)) curTab = tabs[0].id;
+if (!(curTab === NEAR && nearOn()) && !tabs.some(t => t.id === curTab)) curTab = tabs[0].id;
 for (const it of items) if (!tabs.some(t => t.id === it.tab)) it.tab = tabs[0].id;
 store.set('items', items);
 const inTab = it => it.tab === curTab;
@@ -99,7 +102,12 @@ const saveItems = () => store.set('items', items);
 /* ── TDX 連線 ─────────────────────── */
 class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
-async function getToken(force) {
+let tokenWait = null;   // 同時好幾個查詢時只換一次通行證
+function getToken(force) {
+  if (!tokenWait || force) tokenWait = getTokenOnce(force).finally(() => { tokenWait = null; });
+  return tokenWait;
+}
+async function getTokenOnce(force) {
   if (!hasKey()) return null;
   const t = store.get('token');
   if (!force && t && t.id === cfg.clientId && t.exp > Date.now() + 60e3) return t.access;
@@ -149,19 +157,21 @@ async function cached(key, days, fn) {
 }
 
 /* ── 各種資料 ─────────────────────── */
+const posOf = p => (p && p.PositionLat ? [p.PositionLat, p.PositionLon] : null);
+
 async function busStopsOfRoute(area, route) {
-  return cached(`sor.${area}.${route}`, 7, async () => {
+  return cached(`sor2.${area}.${route}`, 7, async () => {
     const rows = await api(`v2/Bus/StopOfRoute/${area}/${encodeURIComponent(route)}`);
     return rows.filter(r => r.RouteName?.Zh_tw === route).map(r => ({
       sub: r.SubRouteUID, subName: r.SubRouteName?.Zh_tw || route, dir: r.Direction,
-      stops: (r.Stops || []).map(s => ({ uid: s.StopUID, name: s.StopName?.Zh_tw || '' })),
+      stops: (r.Stops || []).map(s => ({ uid: s.StopUID, name: s.StopName?.Zh_tw || '', pos: posOf(s.StopPosition) })),
     }));
   });
 }
 
-const metroStations = sys => cached(`m.${sys}.st`, 30, async () =>
-  (await api(`v2/Rail/Metro/Station/${sys}`, { $select: 'StationID,StationName' }))
-    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID })).sort(byId));
+const metroStations = sys => cached(`m2.${sys}.st`, 30, async () =>
+  (await api(`v2/Rail/Metro/Station/${sys}`, { $select: 'StationID,StationName,StationPosition' }))
+    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID, pos: posOf(s.StationPosition) })).sort(byId));
 
 const metroTimetable = (sys, id) => cached(`m.${sys}.tt.${id}`, 7, async () =>
   (await api(`v2/Rail/Metro/StationTimeTable/${sys}`, { $filter: `StationID eq '${id}'` })).map(t => ({
@@ -176,9 +186,9 @@ const tmrtFrequency = () => cached('m.TMRT.freq', 7, async () =>
   })));
 
 const shortType = s => (s || '').replace(/\(.*$/, '').replace(/（.*$/, '').trim();
-const traStations = () => cached('tra.st', 30, async () =>
+const traStations = () => cached('tra2.st', 30, async () =>
   ((await api('v3/Rail/TRA/Station')).Stations || [])
-    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID })).sort(byId));
+    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID, pos: posOf(s.StationPosition) })).sort(byId));
 const traTimetable = id => cached(`tra.tt.${id}.${ymd()}`, 1, async () => {
   const j = await api(`v3/Rail/TRA/DailyStationTimetable/Today/Station/${id}`);
   const out = [];
@@ -190,18 +200,34 @@ const traTimetable = id => cached(`tra.tt.${id}.${ymd()}`, 1, async () => {
   return out;
 });
 
-const thsrStations = () => cached('thsr.st', 30, async () =>
-  (await api('v2/Rail/THSR/Station', { $select: 'StationID,StationName' }))
-    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID })).sort(byId));
+const thsrStations = () => cached('thsr2.st', 30, async () =>
+  (await api('v2/Rail/THSR/Station', { $select: 'StationID,StationName,StationPosition' }))
+    .map(s => ({ id: s.StationID, name: s.StationName?.Zh_tw || s.StationID, pos: posOf(s.StationPosition) })).sort(byId));
 const thsrTimetable = id => cached(`thsr.tt.${id}.${ymd()}`, 1, async () =>
   (await api(`v2/Rail/THSR/DailyTimetable/Station/${id}/${ymd()}`)).map(t => ({
     dir: t.Direction, no: t.TrainNo, dest: t.EndingStationName?.Zh_tw || '', time: (t.DepartureTime || t.ArrivalTime || '').slice(0, 5),
   })));
 
 const bikeName = s => (s || '').replace(/^YouBike\s*\d(\.\d)?_?/i, '');
-const bikeStations = city => cached(`bike.st.${city}`, 7, async () =>
-  (await api(`v2/Bike/Station/City/${city}`, { $select: 'StationUID,StationName' }))
-    .map(s => ({ id: s.StationUID, name: bikeName(s.StationName?.Zh_tw) || s.StationUID })));
+const bikeStations = city => cached(`bike2.st.${city}`, 7, async () =>
+  (await api(`v2/Bike/Station/City/${city}`, { $select: 'StationUID,StationName,StationPosition' }))
+    .map(s => ({ id: s.StationUID, name: bikeName(s.StationName?.Zh_tw) || s.StationUID, pos: posOf(s.StationPosition) })));
+
+/* 公車站位（同一個位置的所有路線） */
+const BEARING = { E: '東行', W: '西行', S: '南行', N: '北行', SE: '東南行', SW: '西南行', NE: '東北行', NW: '西北行' };
+async function busStations(area, kw) {
+  const q = kw.replace(/'/g, "''");
+  const rows = await api(`v2/Bus/Station/${area}`, { $filter: `contains(StationName/Zh_tw,'${q}')`, $top: 60 });
+  return rows.map(s => ({
+    id: s.StationUID, name: s.StationName?.Zh_tw || '', pos: posOf(s.StationPosition), bearing: BEARING[s.Bearing] || '',
+    stops: (s.Stops || []).map(x => ({ uid: x.StopUID, route: x.RouteName?.Zh_tw || '' })),
+  }));
+}
+const distM = (a, b) => {
+  const R = 6371e3, r = Math.PI / 180, dLat = (b[0] - a[0]) * r, dLon = (b[1] - a[1]) * r;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
 
 /* 時刻字串 → 今天的 Date（凌晨 0–3 點算當天深夜的班次） */
 function timeToday(t, base = new Date()) {
@@ -216,6 +242,15 @@ const servesServiceDay = days => !!days[WEEK[serviceDate().getDay()]];
 /* ── 更新 ─────────────────────────── */
 async function refresh(manual) {
   if (syncing) return;
+  if (curTab === NEAR) {
+    syncing = true; lastAttempt = Date.now(); $('#btnRefresh').classList.add('spin');
+    if (manual) { near.posAt = 0; }
+    await refreshNearby();
+    lastError = near.err && !/定位|位置/.test(near.err) ? near.err : '';
+    if (!near.err) lastSync = Date.now();
+    syncing = false; $('#btnRefresh').classList.remove('spin'); renderSynced();
+    return;
+  }
   const targets = items.filter(it => inTab(it) && (!it.hidden || $('#more').open));
   if (!targets.length) { render(); return; }
   syncing = true; lastAttempt = Date.now(); $('#btnRefresh').classList.add('spin');
@@ -229,6 +264,7 @@ async function refresh(manual) {
   for (const it of targets.filter(i => i.type === 'tra')) jobs.push(guard([it], refreshTra));
   for (const it of targets.filter(i => i.type === 'thsr')) jobs.push(guard([it], refreshThsr));
   for (const list of group(targets.filter(i => i.type === 'bike'), i => i.city)) jobs.push(guard(list, refreshBike));
+  for (const it of targets.filter(i => i.type === 'stop')) jobs.push(guard([it], refreshStop));
 
   const out = await Promise.allSettled(jobs);
   const fail = out.find(o => o.status === 'rejected');
@@ -367,6 +403,156 @@ async function refreshBike(list) {
   }
 }
 
+// 站牌：一次查所有經過的路線
+async function refreshStop([it]) { results[it.id] = await stopResult(it.groups); }
+async function stopResult(groups, prefetched) {
+  const now = Date.now(), per = {};
+  for (const g of groups) {
+    const rows = prefetched ? (prefetched[g.area] || []).filter(r => g.uids.includes(r.StopUID)) : await etaByStops(g.area, g.uids);
+    for (const r of rows) {
+      const route = r.RouteName?.Zh_tw || '';
+      const sub = r.SubRouteName?.Zh_tw || '';
+      const name = sub && sub.startsWith(route) && sub.length - route.length <= 2 ? sub : route;   // 2088A 這種副線分開列
+      const e = per[name] ||= { name, at: [], status: null, next: null };
+      if (r.EstimateTime != null && (r.StopStatus === 0 || r.StopStatus == null)) {
+        const dt = Date.parse(r.DataTime); const base = isNaN(dt) || dt > now ? now : dt;
+        const at = base + r.EstimateTime * 1000;
+        if (at > now - 20e3) e.at.push(at);
+      } else if (r.StopStatus != null) {
+        if (e.status == null || r.StopStatus === 1) e.status = r.StopStatus;
+        if (r.NextBusTime) { const d = Date.parse(r.NextBusTime); if (!isNaN(d) && d > now && (!e.next || d < e.next)) e.next = d; }
+      }
+    }
+  }
+  const routes = Object.values(per).map(e => ({ name: e.name, at: e.at.sort((a, b) => a - b)[0] || null, status: e.status, next: e.next }))
+    .sort((a, b) => (a.at ?? (a.next ? a.next + 864e5 : Infinity)) - (b.at ?? (b.next ? b.next + 864e5 : Infinity)) || a.name.localeCompare(b.name, 'zh', { numeric: true }));
+  return routes.length ? { kind: 'multi', routes } : { kind: 'word', word: '暫無資料', dim: true };
+}
+// 依站牌代碼查到站時間（太多就分批）
+async function etaByStops(area, uids) {
+  const out = [];
+  for (let i = 0; i < uids.length; i += 40) {
+    out.push(...await api(`v2/Bus/EstimatedTimeOfArrival/${area}`, {
+      $filter: uids.slice(i, i + 40).map(u => `StopUID eq '${u}'`).join(' or '),
+      $select: 'StopUID,RouteName,SubRouteName,EstimateTime,StopStatus,NextBusTime,DataTime',
+    }));
+  }
+  return out;
+}
+
+/* ── 附近站牌 ─────────────────────── */
+// 粗略的縣市範圍（重疊沒關係，會多查一個縣市）
+const CITY_BOX = {
+  Keelung: [25.05, 25.21, 121.62, 121.83], Taipei: [24.96, 25.22, 121.45, 121.67], NewTaipei: [24.67, 25.30, 121.28, 122.01],
+  Taoyuan: [24.59, 25.12, 120.98, 121.47], Hsinchu: [24.71, 24.86, 120.88, 121.03], HsinchuCounty: [24.43, 24.95, 120.90, 121.43],
+  MiaoliCounty: [24.25, 24.75, 120.60, 121.27], Taichung: [23.99, 24.45, 120.46, 121.46], ChanghuaCounty: [23.78, 24.21, 120.23, 120.70],
+  NantouCounty: [23.43, 24.26, 120.60, 121.35], YunlinCounty: [23.49, 23.84, 120.10, 120.73], Chiayi: [23.44, 23.52, 120.40, 120.50],
+  ChiayiCounty: [23.22, 23.65, 120.10, 120.95], Tainan: [22.88, 23.42, 120.02, 120.66], Kaohsiung: [22.46, 23.48, 120.17, 121.05],
+  PingtungCounty: [21.89, 22.88, 120.42, 120.91], YilanCounty: [24.30, 24.99, 121.30, 122.00], HualienCounty: [23.10, 24.40, 121.20, 121.72],
+  TaitungCounty: [21.95, 23.45, 120.73, 121.57], KinmenCounty: [24.38, 24.53, 118.20, 118.50], PenghuCounty: [23.18, 23.80, 119.30, 119.75],
+};
+const near = { pos: null, at: 0, posAt: 0, stations: null, res: {}, err: '', loading: false };
+function getPos(maxAge) {
+  return new Promise((ok, no) => {
+    if (!navigator.geolocation) return no(new Error('這個瀏覽器不能定位'));
+    navigator.geolocation.getCurrentPosition(p => ok([p.coords.latitude, p.coords.longitude]),
+      e => no(new Error(e.code === 1 ? '沒有定位權限：請在瀏覽器／iPhone 設定裡允許定位' : '抓不到目前位置')),
+      { timeout: 12000, maximumAge: maxAge, enableHighAccuracy: true });
+  });
+}
+async function nearbyStations(me) {
+  const key = `near.${me[0].toFixed(3)}.${me[1].toFixed(3)}`;
+  return cached(key, 3, async () => {
+    const areas = Object.entries(CITY_BOX).filter(([, b]) => me[0] >= b[0] && me[0] <= b[1] && me[1] >= b[2] && me[1] <= b[3]).map(([c]) => 'City/' + c);
+    areas.push('InterCity');
+    const all = [];
+    for (const radius of [400, 900]) {
+      const lists = await Promise.all(areas.map(a => api(`v2/Bus/Station/${a}`, {
+        $spatialFilter: `nearby(${me[0]},${me[1]},${radius})`, $select: 'StationUID,StationName,StationPosition,Bearing,Stops',
+      }).then(rows => rows.map(s => ({ area: a, s })), () => [])));
+      all.push(...lists.flat());
+      if (all.some(x => (x.s.Stops || []).length)) break;
+    }
+    // 同一個位置（60 公尺內、同方向、名稱相近）的市區公車和客運站牌併成一個
+    const items = all.filter(x => x.s.StationPosition && (x.s.Stops || []).length).map(({ area, s }) => ({
+      area, name: s.StationName?.Zh_tw || '', pos: posOf(s.StationPosition), bearing: BEARING[s.Bearing] || '',
+      uids: [...new Set(s.Stops.map(x => x.StopUID))], routes: s.Stops.map(x => x.RouteName?.Zh_tw || ''),
+    }));
+    const clusters = [];
+    for (const x of items) {
+      const c = clusters.find(c => distM(c.pos, x.pos) < 60 && (!c.bearing || !x.bearing || c.bearing === x.bearing) &&
+        (c.name.slice(0, 2) === x.name.slice(0, 2) || distM(c.pos, x.pos) < 25));
+      if (c) {
+        const g = c.groups.find(g => g.area === x.area);
+        if (g) g.uids = [...new Set([...g.uids, ...x.uids])]; else c.groups.push({ area: x.area, uids: x.uids });
+        c.routes = [...new Set([...c.routes, ...x.routes])];
+        if (!c.bearing) c.bearing = x.bearing;
+      } else clusters.push({ name: x.name, pos: x.pos, bearing: x.bearing, groups: [{ area: x.area, uids: x.uids }], routes: [...new Set(x.routes)] });
+    }
+    return clusters;
+  });
+}
+async function refreshNearby() {
+  near.loading = true; near.err = '';
+  renderNearby();
+  try {
+    if (!near.pos || Date.now() - near.posAt > 60e3) {
+      const p = await getPos(30e3);
+      if (!near.pos || distM(p, near.pos) > 50) near.stations = null;
+      near.pos = p; near.posAt = Date.now();
+    }
+    if (!near.stations) {
+      near.stations = (await nearbyStations(near.pos)).map(c => ({ ...c, dist: distM(near.pos, c.pos) }))
+        .sort((a, b) => a.dist - b.dist).slice(0, 6);
+    }
+    // 每個地區一次查完附近所有站牌的到站時間
+    const byArea = {};
+    for (const c of near.stations) for (const g of c.groups) byArea[g.area] ||= new Set();
+    for (const c of near.stations) for (const g of c.groups) for (const u of g.uids) byArea[g.area].add(u);
+    const pre = {};
+    await Promise.all(Object.entries(byArea).map(async ([a, set]) => { pre[a] = await etaByStops(a, [...set]); }));
+    for (const c of near.stations) near.res[nearKey(c)] = await stopResult(c.groups, pre);
+    near.at = Date.now();
+  } catch (e) { near.err = e.message; }
+  near.loading = false;
+  renderNearby();
+}
+const nearKey = c => c.name + c.bearing + c.pos;
+function nearRowHtml(c, i) {
+  const walk = Math.max(1, Math.round(c.dist / 75));
+  return `<li class="item near-row" data-near="${i}">
+    <span class="grip"></span>
+    <div class="badge"><b class="small">${c.dist < 1000 ? Math.round(c.dist) + '<small>m</small>' : (c.dist / 1000).toFixed(1) + '<small>km</small>'}</b><span class="label">${i === 0 ? '最近・' : ''}走 ${walk} 分</span></div>
+    <div class="where">
+      <div class="stop" title="${esc(c.name)}">${esc(c.name)}</div>
+      <div class="toward">${esc((c.bearing ? c.bearing + '・' : '') + c.routes.join('、'))}</div>
+      <button type="button" class="save-near" data-save="${i}">＋ 存起來</button>
+    </div>
+    ${etaFromRes(near.res[nearKey(c)], '…')}
+  </li>`;
+}
+function renderNearby() {
+  if (curTab !== NEAR) return;
+  $('#more').hidden = true; $('#listMore').innerHTML = ''; $('#empty').hidden = true;
+  let html = '';
+  if (near.err) html = `<li class="near-msg err">${esc(near.err)}<br><button type="button" data-act="near-retry">再試一次</button></li>`;
+  else if (!near.stations) html = `<li class="near-msg">${near.loading ? '正在找你附近的站牌…' : '按「重新整理」找附近的站牌'}</li>`;
+  else if (!near.stations.length) html = `<li class="near-msg">附近 900 公尺內找不到公車站牌。</li>`;
+  else html = near.stations.map(nearRowHtml).join('');
+  $('#list').innerHTML = html;
+}
+document.addEventListener('click', async e => {
+  if (e.target.closest('[data-act="near-retry"]')) { near.pos = null; near.stations = null; return refreshNearby(); }
+  const b = e.target.closest('[data-save]'); if (!b) return;
+  const c = near.stations?.[b.dataset.save]; if (!c) return;
+  // 存到最近的分頁（沒有就第一個）
+  const tabId = nearestTab(c.pos) || tabs[0].id;
+  items.push({ id: newId(), type: 'stop', tab: tabId, groups: c.groups, stationName: c.name, pos: c.pos,
+    toward: (c.bearing ? c.bearing + '・' : '') + c.routes.join('、') });
+  saveItems(); renderTabs();
+  toast(`已存到「${tabs.find(t => t.id === tabId).name}」`);
+});
+
 /* ── 畫面 ─────────────────────────── */
 function badgeHtml(it) {
   if (it.type === 'bus') {
@@ -379,13 +565,14 @@ function badgeHtml(it) {
   }
   if (it.type === 'tra') return `<b class="cjk">台鐵</b><span class="label">TRA</span>`;
   if (it.type === 'thsr') return `<b class="cjk">高鐵</b><span class="label">THSR</span>`;
+  if (it.type === 'stop') return `<b class="cjk">站牌</b><span class="label">${esc(it.groups.map(g => AREA_NAME[g.area] || '').join('＋'))}</span>`;
   if (it.type === 'bike') return `<b class="tiny">YouBike</b><span class="label">${esc((BIKE_CITIES.find(c => c[0] === it.city) || [, ''])[1])}</span>`;
   return '';
 }
 
-function etaHtml(it) {
-  const r = results[it.id];
-  if (!r) return `<div class="eta dim"><div class="word">${it.hidden && !$('#more').open ? '' : '…'}</div></div>`;
+function etaHtml(it) { return etaFromRes(results[it.id], it.hidden && !$('#more').open ? '' : '…'); }
+function etaFromRes(r, placeholder) {
+  if (!r) return `<div class="eta dim"><div class="word">${placeholder}</div></div>`;
   if (r.error && !r.kind) return `<div class="eta err"><div class="word">查詢失敗</div><div class="sub">${esc(shortErr(r.error))}</div></div>`;
   const stale = r.error ? `<div class="sub" title="${esc(r.error)}">（更新失敗，顯示舊資料）</div>` : '';
   const now = Date.now();
@@ -415,6 +602,21 @@ function etaHtml(it) {
     const min = Math.floor(sec / 60);
     const big = min >= 100 ? `<div class="big">${hhmm(new Date(next[0].at))}</div>` : `<div class="big">${min}<small>分</small></div>`;
     return `<div class="eta${min <= 3 ? ' soon' : ''}">${big}<div class="sub">${sub}</div>${later ? `<div class="sub">${later}</div>` : ''}${stale}</div>`;
+  }
+  if (r.kind === 'multi') {
+    const line = x => {
+      if (x.at) {
+        const m = Math.floor((x.at - now) / 60e3);
+        return { soon: m <= 3, txt: m < 1 ? '進站中' : `${m} 分` };
+      }
+      if (x.next) return { txt: `${hhmm(new Date(x.next))} 發車`, dim: true };
+      return { txt: BUS_STATUS[x.status] || '—', dim: true };
+    };
+    const first = r.routes[0], f = line(first);
+    const rest = r.routes.slice(1, 5).map(x => { const l = line(x); return `<div class="mrow${l.soon ? ' soon' : ''}${l.dim ? ' dim' : ''}"><b>${esc(x.name)}</b><span>${l.txt}</span></div>`; }).join('');
+    const more = r.routes.length > 5 ? `<div class="sub">還有 ${r.routes.length - 5} 條路線</div>` : '';
+    const bigTxt = first.at ? (f.txt === '進站中' ? `<div class="word">進站中</div>` : `<div class="big">${Math.floor((first.at - now) / 60e3)}<small>分</small></div>`) : `<div class="word">${esc(f.txt)}</div>`;
+    return `<div class="eta multi${f.soon ? ' soon' : ''}${f.dim ? ' dim' : ''}"><div class="mhead"><span class="tag">${esc(first.name)}</span>${bigTxt}</div>${rest ? `<div class="mlist">${rest}</div>` : ''}${more}${stale}</div>`;
   }
   if (r.kind === 'bike') {
     const eb = r.ebike ? `（電輔 ${r.ebike}）` : '';
@@ -451,6 +653,8 @@ function itemHtml(it) {
 
 function render() {
   renderTabs();
+  document.body.classList.toggle('nearby', curTab === NEAR);
+  if (curTab === NEAR) { renderNearby(); renderSynced(); return; }
   const mine = items.filter(inTab);
   const shown = mine.filter(i => !i.hidden), folded = mine.filter(i => i.hidden);
   $('#list').innerHTML = shown.map(itemHtml).join('');
@@ -477,16 +681,17 @@ function tick() {
   if (!editing) {
     // 只更新倒數，不重畫整個清單
     for (const li of document.querySelectorAll('.item')) {
-      const it = items.find(i => i.id === li.dataset.id);
-      if (!it) continue;
+      let html;
+      if (li.dataset.near != null) { const c = near.stations?.[li.dataset.near]; if (!c) continue; html = etaFromRes(near.res[nearKey(c)], '…'); }
+      else { const it = items.find(i => i.id === li.dataset.id); if (!it) continue; html = etaHtml(it); }
       const old = li.querySelector('.eta');
-      const tmp = document.createElement('div'); tmp.innerHTML = etaHtml(it);
+      const tmp = document.createElement('div'); tmp.innerHTML = html;
       if (old && old.outerHTML !== tmp.firstElementChild.outerHTML) old.replaceWith(tmp.firstElementChild);
     }
   }
   renderSynced();
   const every = Number(cfg.refresh) * 1000;
-  if (every && hasKey() && !document.hidden && !syncing && items.length && Date.now() - lastAttempt >= every) refresh();
+  if (every && hasKey() && !document.hidden && !syncing && (items.length || curTab === NEAR) && Date.now() - lastAttempt >= every) refresh();
 }
 
 function showBanner(html, isHtml) {
@@ -578,7 +783,7 @@ let addKind = 'bus', busData = null;
 const addMsg = (m, err) => { const el = $('#addMsg'); el.textContent = m || ''; el.classList.toggle('err', !!err); };
 const show = (el, on) => { (el.closest('.field') || el).hidden = !on; };
 
-$('#busArea').innerHTML = BUS_AREAS.map(a => `<option value="${a[0]}">${esc(a[1])}</option>`).join('');
+$('#busArea').innerHTML = $('#stopArea').innerHTML = BUS_AREAS.map(a => `<option value="${a[0]}">${esc(a[1])}</option>`).join('');
 $('#metroSys').innerHTML = Object.entries(METRO).map(([k, v]) => `<option value="${k}">${esc(v.name)}</option>`).join('');
 $('#bikeCity').innerHTML = BIKE_CITIES.map(c => `<option value="${c[0]}">${esc(c[1])}</option>`).join('');
 
@@ -658,6 +863,27 @@ function fillBusStops() {
   updateAddOk();
 }
 $('#busStop').onchange = updateAddOk;
+
+/* 站牌（所有路線） */
+let stopList = null;
+const routeNames = st => [...new Set(st.stops.map(x => x.route))].sort((a, b) => a.localeCompare(b, 'zh', { numeric: true }));
+async function queryStop() {
+  const area = $('#stopArea').value, kw = $('#stopKw').value.trim();
+  if (!kw) return;
+  stopList = null; $('#stopStation').innerHTML = ''; updateAddOk();
+  addMsg('查詢站牌中…');
+  try {
+    stopList = (await busStations(area, kw)).filter(s => s.stops.length);
+    if (!stopList.length) { addMsg(`找不到名稱有「${kw}」的站牌`, true); return; }
+    $('#stopStation').innerHTML = stopList.map((s, i) =>
+      `<option value="${i}">${esc(s.name)}${s.bearing ? '・' + s.bearing : ''}　${esc(routeNames(s).join('、'))}</option>`).join('');
+    addMsg(stopList.length > 1 ? '同名站牌通常是馬路兩側（不同方向），看經過的路線或方位來選' : '');
+  } catch (e) { addMsg(e.message, true); }
+}
+$('#stopQuery').onclick = queryStop;
+$('#stopKw').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); queryStop(); } });
+$('#stopArea').onchange = () => { stopList = null; $('#stopStation').innerHTML = ''; updateAddOk(); };
+$('#stopStation').onchange = updateAddOk;
 
 /* 車站類（捷運、台鐵、高鐵、YouBike）共用的「篩選＋清單」選擇器 */
 function makePicker({ prefix, source, showId = true, onPick }) {
@@ -741,12 +967,13 @@ $('#bikeCity').onchange = () => { $('#bikeFilter').value = ''; pickers.bike.load
 function updateAddOk() {
   let ok = false;
   if (addKind === 'bus') ok = !!(busData && $('#busStop').value !== '' && !$('#busStop').closest('.field').hidden);
+  else if (addKind === 'stop') ok = !!(stopList && $('#stopStation').value !== '');
   else if (addKind === 'metro' || addKind === 'tra') ok = !!(pickers[addKind].station() && pickers[addKind].dirs);
   else if (pickers[addKind]) ok = !!pickers[addKind].station();
   $('#addOk').disabled = !ok;
 }
 
-$('#addOk').onclick = () => {
+$('#addOk').onclick = async () => {
   const id = newId();
   const nick = $('#addNick').value.trim();
   let it;
@@ -755,23 +982,41 @@ $('#addOk').onclick = () => {
     it = { id, type: 'bus', area: busData.area, route: busData.route, dir: s.dir, sub: s.sub, stopUID: stop.uid,
       stopName: stop.name, toward: `往 ${s.stops[s.stops.length - 1]?.name || ''}` };
     if (s.subName !== busData.route && $('#busOnlySub').checked) it.only = s.subName;
+    it.pos = stop.pos;
+  } else if (addKind === 'stop') {
+    const area = $('#stopArea').value, st = stopList[$('#stopStation').value];
+    const groups = [{ area, uids: st.stops.map(x => x.uid) }];
+    let routes = routeNames(st);
+    // 市區公車站牌：同一個位置的客運站牌也一起併進來（例如海大的 1579、2088）
+    if (area !== 'InterCity' && st.pos) {
+      $('#addOk').disabled = true; addMsg('合併附近的客運站牌…');
+      try {
+        const base = st.name.replace(/[（(].*$/, '').slice(0, 6) || st.name;
+        const near = (await busStations('InterCity', base)).filter(x => x.pos && distM(x.pos, st.pos) < 120 && (!st.bearing || !x.bearing || x.bearing === st.bearing));
+        const uids = [...new Set(near.flatMap(x => x.stops.map(y => y.uid)))];
+        if (uids.length) { groups.push({ area: 'InterCity', uids }); routes = [...routes, ...new Set(near.flatMap(routeNames))]; }
+      } catch (e) { /* 合併失敗就只用市區公車 */ }
+    }
+    it = { id, type: 'stop', groups, stationName: st.name, pos: st.pos,
+      toward: `${st.bearing ? st.bearing + '・' : ''}${[...new Set(routes)].join('、')}` };
   } else if (addKind === 'metro') {
     const p = pickers.metro, st = p.station(), d = p.dirs[$('#metroDir').value], sys = $('#metroSys').value;
     it = { id, type: 'metro', sys, stationID: st.id, stationName: st.name, line: d.line, dir: d.dir, dests: d.dests || [],
-      toward: METRO[sys].headway ? `綠線 ${d.label}` : d.label };
+      toward: METRO[sys].headway ? `綠線 ${d.label}` : d.label, pos: st.pos };
   } else if (addKind === 'tra') {
     const p = pickers.tra, st = p.station(), d = p.dirs[$('#traDir').value];
-    it = { id, type: 'tra', stationID: st.id, stationName: st.name, dir: d.dir, toward: d.short };
+    it = { id, type: 'tra', stationID: st.id, stationName: st.name, dir: d.dir, toward: d.short, pos: st.pos };
   } else if (addKind === 'thsr') {
     const st = pickers.thsr.station(), dir = Number($('#thsrDir').value);
-    it = { id, type: 'thsr', stationID: st.id, stationName: st.name, dir, toward: dir === 0 ? '南下' : '北上' };
+    it = { id, type: 'thsr', stationID: st.id, stationName: st.name, dir, toward: dir === 0 ? '南下' : '北上', pos: st.pos };
   } else if (addKind === 'bike') {
     const st = pickers.bike.station();
-    it = { id, type: 'bike', city: $('#bikeCity').value, stationID: st.id, stationName: st.name, toward: 'YouBike 站' };
+    it = { id, type: 'bike', city: $('#bikeCity').value, stationID: st.id, stationName: st.name, toward: 'YouBike 站', pos: st.pos };
   }
   if (!it) return;
+  if (!it.pos) delete it.pos;
   if (nick) it.nick = nick;
-  it.tab = curTab;
+  it.tab = curTab === NEAR ? (it.pos && nearestTab(it.pos)) || tabs[0].id : curTab;
   items.push(it); saveItems();
   $('#dlgAdd').close();
   render();
@@ -783,12 +1028,14 @@ const setMsg = (m, err) => { const el = $('#setMsg'); el.textContent = m || ''; 
 function openSettings() {
   $('#cfgId').value = cfg.clientId; $('#cfgSecret').value = cfg.clientSecret;
   $('#cfgRefresh').value = String(cfg.refresh);
+  $('#cfgStart').value = cfg.start || 'nearby';
+  $('#cfgNearby').checked = nearOn();
   $('#cfgBackup').value = JSON.stringify({ tabs, items });
   setMsg('');
   $('#dlgSettings').showModal();
 }
 function readCfgForm() {
-  return { clientId: $('#cfgId').value.trim(), clientSecret: $('#cfgSecret').value.trim(), refresh: Number($('#cfgRefresh').value) };
+  return { clientId: $('#cfgId').value.trim(), clientSecret: $('#cfgSecret').value.trim(), refresh: Number($('#cfgRefresh').value), start: $('#cfgStart').value, nearby: $('#cfgNearby').checked };
 }
 $('#cfgTest').onclick = async () => {
   const prev = cfg; cfg = readCfgForm();
@@ -802,6 +1049,10 @@ $('#cfgSave').onclick = () => {
   cfg = n; store.set('cfg', cfg);
   $('#dlgSettings').close();
   keyBanner(); lastError = ''; refresh();
+  if (!nearOn() && curTab === NEAR) curTab = tabs[0].id;
+  if (cfg.start === 'nearby' && nearOn()) { manualAt = 0; switchTab(NEAR, true); }
+  if (cfg.start === 'auto') { manualAt = 0; autoTab(true); }
+  render(); backfillPos();
 };
 $('#cfgCopy').onclick = async () => {
   try { await navigator.clipboard.writeText($('#cfgBackup').value); setMsg('已複製'); }
@@ -819,7 +1070,7 @@ $('#cfgImport').onclick = () => {
   try {
     let v = JSON.parse($('#cfgBackup').value), t = null;
     if (v && !Array.isArray(v)) { t = v.tabs; v = v.items; }
-    if (!Array.isArray(v) || v.some(x => !x || !x.id || !['bus', 'metro', 'trtc', 'tmrt', 'tra', 'thsr', 'bike'].includes(x.type))) throw 0;
+    if (!Array.isArray(v) || v.some(x => !x || !x.id || !['bus', 'stop', 'metro', 'trtc', 'tmrt', 'tra', 'thsr', 'bike'].includes(x.type))) throw 0;
     if (t && (!Array.isArray(t) || !t.length || t.some(x => !x || !x.id))) throw 0;
     if (!confirm(`用匯入的 ${t ? t.length + ' 個分頁、' : ''}${v.length} 個項目取代現在的清單？`)) return;
     if (t) tabs = t;
@@ -836,8 +1087,8 @@ $('#cfgImport').onclick = () => {
 /* ── 分頁 ─────────────────────────── */
 function renderTabs() {
   const cur = tabs.find(t => t.id === curTab);
-  $('#tabbar').innerHTML = tabs.map(t => {
-    const n = items.filter(i => i.tab === t.id && !i.hidden).length;
+  $('#tabbar').innerHTML = tabList().map(t => {
+    const n = t.id === NEAR ? '' : items.filter(i => i.tab === t.id && !i.hidden).length;
     return `<button type="button" role="tab" data-tab="${esc(t.id)}" aria-selected="${t.id === curTab}" class="${t.id === curTab ? 'on' : ''}">${esc(t.name)}<sup>${n}</sup></button>`;
   }).join('') + `<button type="button" class="tab-add" data-tabact="new" title="新增分頁">＋</button>`;
   $('#tabTools').innerHTML = cur ? `<span class="label">分頁「${esc(cur.name)}」</span>
@@ -846,7 +1097,9 @@ function renderTabs() {
     <button type="button" data-tabact="rename">改名</button>
     <button type="button" data-tabact="delete" ${tabs.length < 2 ? 'disabled' : ''}>刪除分頁</button>` : '';
 }
-function switchTab(id) {
+let manualAt = 0, lastGeo = 0;
+function switchTab(id, auto) {
+  if (!auto) manualAt = Date.now();
   if (id === curTab) return;
   curTab = id; saveTabs();
   $('#more').open = false;
@@ -900,13 +1153,73 @@ $('main').addEventListener('touchend', e => {
   const dx = e.changedTouches[0].clientX - touchX, dy = e.changedTouches[0].clientY - touchY;
   touchX = null;
   if (Math.abs(dx) < 70 || Math.abs(dy) > Math.abs(dx) * 0.6) return;
-  const i = tabs.findIndex(t => t.id === curTab), j = dx < 0 ? i + 1 : i - 1;
-  if (j >= 0 && j < tabs.length) switchTab(tabs[j].id);
+  const tl = tabList(), i = tl.findIndex(t => t.id === curTab), j = dx < 0 ? i + 1 : i - 1;
+  if (j >= 0 && j < tl.length) switchTab(tl[j].id);
 }, { passive: true });
+
+/* ── 依位置自動切分頁 ─────────────── */
+// 舊項目沒有座標：從快取的站牌／車站資料補上
+async function backfillPos() {
+  if (!hasKey()) return;
+  let changed = false;
+  for (const it of items) {
+    if (it.pos) continue;
+    try {
+      let p = null;
+      if (it.type === 'bus') {
+        for (const sub of await busStopsOfRoute(it.area, it.route)) { const f = sub.stops.find(x => x.uid === it.stopUID); if (f?.pos) { p = f.pos; break; } }
+      } else if (it.type === 'metro') p = (await metroStations(it.sys)).find(x => x.id === it.stationID)?.pos;
+      else if (it.type === 'tra') p = (await traStations()).find(x => x.id === it.stationID)?.pos;
+      else if (it.type === 'thsr') p = (await thsrStations()).find(x => x.id === it.stationID)?.pos;
+      else if (it.type === 'bike') p = (await bikeStations(it.city)).find(x => x.id === it.stationID)?.pos;
+      if (p) { it.pos = p; changed = true; }
+    } catch { }
+  }
+  if (changed) { saveItems(); autoTab(true); }
+}
+function nearestTab(me) {
+  let best = null, bd = Infinity;
+  for (const it of items) {
+    if (!it.pos) continue;
+    const d = distM(me, it.pos);
+    if (d < bd && tabs.some(t => t.id === it.tab)) { bd = d; best = it.tab; }
+  }
+  return best;
+}
+function autoTab(force) {
+  if (cfg.start !== 'auto' || !navigator.geolocation || tabs.length < 2) return;
+  if (Date.now() - manualAt < 30 * 60e3 || (!force && Date.now() - lastGeo < 5 * 60e3)) return;
+  lastGeo = Date.now();
+  navigator.geolocation.getCurrentPosition(p => {
+    const id = nearestTab([p.coords.latitude, p.coords.longitude]);
+    if (id && id !== curTab && Date.now() - manualAt > 30 * 60e3) {
+      switchTab(id, true);
+      toast(`📍 依你的位置切到「${tabs.find(t => t.id === id).name}」`);
+    }
+  }, () => { }, { timeout: 10000, maximumAge: 10 * 60e3, enableHighAccuracy: false });
+}
+let toastTimer = null;
+function toast(msg) {
+  const el = $('#toast'); el.textContent = msg; el.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
+}
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  // 離開超過 10 分鐘再回來：照「打開時顯示」的設定重新選分頁
+  if (Date.now() - hiddenAt > 10 * 60e3) {
+    if (cfg.start === 'nearby' && nearOn() && Date.now() - manualAt > 30 * 60e3) { near.posAt = 0; if (curTab !== NEAR) switchTab(NEAR, true); else refresh(); }
+    else autoTab();
+  }
+});
 
 /* ── 開始 ─────────────────────────── */
 keyBanner();
+if (cfg.start === 'nearby' && nearOn()) curTab = NEAR;
+if (curTab === NEAR && !nearOn()) curTab = tabs[0].id;
 render();
 tick();
 setInterval(tick, 1000);
-if (items.length) refresh();
+refresh();
+autoTab(true);
+setTimeout(backfillPos, 4000);

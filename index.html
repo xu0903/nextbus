@@ -40,6 +40,7 @@
 </header>
 
 <div id="banner" class="banner" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
 
 <main>
   <ol id="list" class="board"></ol>
@@ -65,6 +66,7 @@
     </div>
     <div class="tabs" role="tablist">
       <button type="button" data-kind="bus" class="on">公車</button>
+      <button type="button" data-kind="stop">站牌</button>
       <button type="button" data-kind="metro">捷運</button>
       <button type="button" data-kind="tra">台鐵</button>
       <button type="button" data-kind="thsr">高鐵</button>
@@ -90,6 +92,20 @@
         <input id="busStopFilter" placeholder="輸入站名篩選，例如 海大、祥豐">
         <select id="busStop" size="7"></select>
       </div>
+    </section>
+
+    <section data-pane="stop" hidden>
+      <label class="field"><span class="label">地區</span>
+        <select id="stopArea"></select>
+      </label>
+      <div class="field"><span class="label">站牌名稱</span>
+        <div class="row">
+          <input id="stopKw" autocomplete="off" placeholder="例如 海大、祥豐、市府轉運站">
+          <button type="button" id="stopQuery">查詢</button>
+        </div>
+        <select id="stopStation" size="7"></select>
+      </div>
+      <p class="note">一列顯示經過這個站牌的所有公車，哪班先到排最前面。選市區公車的站牌時，同一個位置的客運（例如 1579、2088）也會自動併進來。</p>
     </section>
 
     <section data-pane="metro" hidden>
@@ -174,6 +190,14 @@
         <option value="0">不要自動更新</option>
       </select>
     </label>
+    <label class="field"><span class="label">打開時顯示</span>
+      <select id="cfgStart">
+        <option value="nearby">📍 附近的站牌（用 GPS 找最近的站牌）</option>
+        <option value="auto">離我最近的分頁（例如人在台中就開「台中」）</option>
+        <option value="last">上次看的分頁</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" id="cfgNearby"> 顯示「📍 附近」分頁</label>
     <p id="setMsg" class="msg" role="status"></p>
     <div class="actions">
       <button type="button" id="cfgTest">測試金鑰</button>

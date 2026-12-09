@@ -249,3 +249,30 @@ textarea { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; re
 @media (max-width: 520px) {
   input, select, textarea { font-size: 16px; }
 }
+
+/* 站牌：多條路線 */
+.eta.multi { min-width: 120px; }
+.eta.multi .mhead { display: flex; align-items: baseline; justify-content: flex-end; gap: 6px; }
+.eta.multi .mhead .tag { font-size: 12px; line-height: 18px; padding: 0 6px; font-weight: 600; }
+.mrow { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; line-height: 1.5; color: var(--text); }
+.mrow b { font-family: var(--font-display); font-weight: 700; }
+.mrow span { font-variant-numeric: tabular-nums; }
+.mrow.soon span { color: var(--accent); font-weight: 600; }
+.mrow.dim span { color: var(--muted); }
+.mlist { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 3px; }
+
+.toast {
+  position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  padding: 8px 14px; background: var(--text); color: var(--surface); font-size: 13px; z-index: 10; white-space: nowrap;
+}
+
+/* 附近 */
+.near-row .badge b small { font-family: var(--font-label); font-size: 11px; margin-left: 1px; color: var(--muted); }
+.save-near { min-height: 22px; margin-top: 4px; padding: 0 8px; font-size: 11px; border-color: var(--line); color: var(--muted); }
+.near-msg { padding: 28px 0; text-align: center; color: var(--muted); list-style: none; }
+.near-msg.err { color: var(--warning); }
+.near-msg button { margin-top: 10px; }
+body.nearby .add-row, body.nearby .tab-tools { display: none !important; }
+body.editing .near-row { grid-template-columns: 84px minmax(0, 1fr) auto; }
+body.editing .near-row .eta { display: block; }
+.near-row .grip { display: none !important; }
