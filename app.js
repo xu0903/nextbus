@@ -126,18 +126,36 @@ async function getTokenOnce(force) {
 }
 
 // path 以 v2/ 或 v3/ 開頭
+// TDX 每秒能查的次數有限：同時最多 2 個查詢，每個間隔 250 毫秒；被擋（429）就等一下重試
+let active = 0, lastCall = 0;
+const waiters = [];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function slot() {
+  while (active >= 2) await new Promise(r => waiters.push(r));
+  active++;
+  const wait = lastCall + 250 - Date.now(); lastCall = Math.max(Date.now(), lastCall + 250);
+  if (wait > 0) await sleep(wait);
+}
+function release() { active--; const w = waiters.shift(); if (w) w(); }
 async function api(path, params = {}) {
+  await slot();
+  try { return await apiNow(path, params); } finally { release(); }
+}
+async function apiNow(path, params) {
   const q = Object.entries({ ...params, $format: 'JSON' }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
   const url = `${API}/${path}?${q}`;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const token = await getToken(attempt > 0);
+  let refreshed = false;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const token = await getToken(refreshed);
     let r;
     try {
       r = await fetch(url, { headers: token ? { authorization: 'Bearer ' + token } : {} });
     } catch { throw new ApiError('連不上 TDX，請檢查網路', 0); }
-    if (r.status === 401 && token && attempt === 0) continue;
+    if (r.status === 401 && token && !refreshed) { refreshed = true; continue; }
     if (r.status === 429) {
-      throw new ApiError(hasKey() ? '查詢太頻繁，稍後會自動再試' : '今天的免金鑰查詢次數（20 次）用完了，請到「設定」填 TDX 金鑰', 429);
+      if (!hasKey()) throw new ApiError('今天的免金鑰查詢次數（20 次）用完了，請到「設定」填 TDX 金鑰', 429);
+      if (attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
+      throw new ApiError('TDX 說查詢太頻繁，稍後會自動再試', 429);
     }
     if (!r.ok) {
       let m = ''; try { m = (await r.json()).Message || ''; } catch { }
@@ -145,6 +163,7 @@ async function api(path, params = {}) {
     }
     return r.json();
   }
+  throw new ApiError('TDX 暫時沒有回應', 0);
 }
 
 /* 快取：很少變的資料（站牌、車站、時刻表）存起來，省查詢次數 */

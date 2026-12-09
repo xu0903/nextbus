@@ -68,19 +68,32 @@ async function getToken(force) {
   kc.set(K.token, { id, access: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 });
   return j.access_token;
 }
-async function api(path, params = {}) {
+// TDX 每秒最多查幾次有限制：所有查詢排隊，一次一個、間隔 300 毫秒
+let lastCall = 0, queue = Promise.resolve();
+const sleep = ms => new Promise(r => Timer.schedule(ms, false, r));
+function api(path, params = {}) {
+  const run = queue.then(() => apiNow(path, params));
+  queue = run.catch(() => { });
+  return run;
+}
+async function apiNow(path, params) {
   const q = Object.entries({ ...params, $format: 'JSON' }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const token = await getToken(attempt > 0);
+  let refreshed = false;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const wait = lastCall + 300 - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastCall = Date.now();
+    const token = await getToken(refreshed);
     const r = new Request(`${API}/${path}?${q}`);
     if (token) r.headers = { authorization: 'Bearer ' + token };
-    const j = await r.loadJSON();
+    let j; try { j = await r.loadJSON(); } catch (e) { j = null; }
     const st = r.response && r.response.statusCode;
-    if (st === 401 && token && attempt === 0) continue;
-    if (st === 429) throw new Error('查詢次數用完');
+    if (st === 401 && token && !refreshed) { refreshed = true; continue; }
+    if (st === 429) { await sleep(1500 * (attempt + 1)); continue; }   // 太頻繁：等一下再試
     if (st && st >= 400) throw new Error(`TDX 錯誤 ${st}`);
     return j;
   }
+  throw new Error('TDX 太忙，稍後再試');
 }
 
 /* ── 時間 ─────────────────────────── */
