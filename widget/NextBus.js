@@ -10,7 +10,7 @@
  * 資料：交通部 TDX。金鑰只存在這支手機的 Keychain。
  */
 
-const VERSION = '1.2.0';   // 跟網頁版同一個版本號
+const VERSION = '1.3.0';   // 跟網頁版同一個版本號
 const WEB_URL = 'https://xu0903.github.io/nextbus/';   // 點小工具會打開網頁版（沒架好也沒關係）
 const API = 'https://tdx.transportdata.tw/api/basic';
 const TOKEN_URL = 'https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token';
@@ -69,43 +69,74 @@ async function getToken(force) {
   kc.set(K.token, { id, access: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 });
   return j.access_token;
 }
-// TDX 每秒最多查幾次有限制。主畫面上好幾個小工具常常同時更新，
-// 所以除了自己排隊，還用一個共用檔案記「上一次查詢的時間」，讓各個小工具彼此錯開。
-const GAP = 400;
-const T0 = Date.now();   // 小工具大約只有 30 秒可以跑，超過 15 秒就不再重試，改用上次的資料
-const paceFile = fm.joinPath(cacheDir, 'lastcall.txt');
-let queue = Promise.resolve();
+// TDX 免費會員：每把金鑰每分鐘最多 5 次查詢，每月點數也有限。
+// 主畫面上好幾個小工具共用這個額度，所以用共用檔案記錄最近的查詢時間：
+// 所有小工具加起來每分鐘最多 PER_MIN 次，超過就不查，改用剛剛查到的資料。
+const PER_MIN = 3;
+const T0 = Date.now();
+const callFile = fm.joinPath(cacheDir, 'calls.json');
 const sleep = ms => new Promise(r => Timer.schedule(ms, false, r));
+function readCalls() { try { return JSON.parse(fm.readString(callFile)); } catch (e) { return { t: [], block: 0 }; } }
+function writeCalls(c) { try { fm.writeString(callFile, JSON.stringify(c)); } catch (e) { } }
+let queue = Promise.resolve();
 function api(path, params = {}) {
   const run = queue.then(() => apiNow(path, params));
   queue = run.catch(() => { });
   return run;
 }
-async function pace() {
-  for (let i = 0; i < 40; i++) {
-    let last = 0; try { last = Number(fm.readString(paceFile)) || 0; } catch (e) { }
-    const wait = last + GAP - Date.now();
-    if (wait <= 0) { fm.writeString(paceFile, String(Date.now())); return; }
-    await sleep(wait + Math.floor(Math.random() * 120));   // 加一點亂數，避免兩個小工具又同時醒來
+async function takeSlot() {
+  for (;;) {
+    const c = readCalls(), now = Date.now();
+    c.t = (c.t || []).filter(x => now - x < 60e3);
+    let wait = 0;
+    if (c.block > now) wait = c.block - now;
+    else if (c.t.length >= PER_MIN) wait = c.t[0] + 60e3 - now + 200;
+    if (wait <= 0) { c.t.push(now); writeCalls(c); return; }
+    if (Date.now() - T0 + wait > 12e3) throw new Error('額度用完，等一下');   // 小工具只有大約 30 秒能跑
+    await sleep(wait + Math.floor(Math.random() * 300));
   }
 }
 async function apiNow(path, params) {
   const q = Object.entries({ ...params, $format: 'JSON' }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
   let refreshed = false;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    await pace();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await takeSlot();
     const token = await getToken(refreshed);
     const r = new Request(`${API}/${path}?${q}`);
     if (token) r.headers = { authorization: 'Bearer ' + token };
     let j; try { j = await r.loadJSON(); } catch (e) { j = null; }
     const st = r.response && r.response.statusCode;
     if (st === 401 && token && !refreshed) { refreshed = true; continue; }
-    if (st === 429 && Date.now() - T0 > 15e3) break;
-    if (st === 429) { fm.writeString(paceFile, String(Date.now() + 1000 * (attempt + 1))); await sleep(1000 * (attempt + 1)); continue; }   // 太頻繁：大家都等一下再試
+    if (st === 429) { const c = readCalls(); c.block = Date.now() + 60e3; writeCalls(c); throw new Error('TDX 額度用完，等一下'); }
     if (st && st >= 400) throw new Error(`TDX 錯誤 ${st}`);
     return j;
   }
-  throw new Error('TDX 太忙，稍後再試');
+  throw new Error('TDX 沒有回應');
+}
+
+// 公車到站資料：同一區的站牌合併成一次查詢，結果存 2 分鐘給其他小工具共用
+const etaFile = fm.joinPath(cacheDir, 'eta.json');
+const ETA_FRESH = 2 * 60e3;
+async function etaRows(area, uids) {
+  let all = {}; try { all = JSON.parse(fm.readString(etaFile)); } catch (e) { }
+  const now = Date.now(), c = all[area] || {};
+  const missing = uids.filter(u => !c[u] || now - c[u].t > ETA_FRESH);
+  if (missing.length) {
+    for (let i = 0; i < missing.length; i += 40) {
+      const part = missing.slice(i, i + 40);
+      const rows = await api(`v2/Bus/EstimatedTimeOfArrival/${area}`, {
+        $filter: part.map(u => `StopUID eq '${u}'`).join(' or '),
+        $select: 'StopUID,Direction,RouteName,SubRouteName,EstimateTime,StopStatus,NextBusTime,DataTime',
+      });
+      const t = Date.now();
+      for (const u of part) c[u] = { t, rows: [] };
+      for (const r of rows || []) if (c[r.StopUID]) c[r.StopUID].rows.push(r);
+    }
+    for (const u of Object.keys(c)) if (now - c[u].t > 30 * 60e3) delete c[u];
+    all[area] = c;
+    try { fm.writeString(etaFile, JSON.stringify(all)); } catch (e) { }
+  }
+  return uids.flatMap(u => (c[u] && c[u].rows) || []);
 }
 
 // 上一次查到的結果：這次查不到時先拿來用，不直接顯示「查詢失敗」
@@ -119,9 +150,9 @@ function saveGood(out) {
 }
 function fallback(id, msg) {
   const g = readGood()[id], now = Date.now();
-  if (g && now - g.t < 30 * 60e3) {
+  if (g && now - g.t < 60 * 60e3) {
     const r = { ...g.r, at: g.r.at ? new Date(g.r.at) : null, stale: true };
-    if (!r.at || r.at.getTime() > now - 60e3) return { ...r, sub: `${hhmm(new Date(g.t))} 的資料` };
+    if (!r.at || r.at.getTime() > now - 60e3) return { ...r, sub: `${hhmm(new Date(g.t))} 查的` };
   }
   return { word: '查詢失敗', sub: msg, failed: true };
 }
@@ -138,10 +169,7 @@ const servesServiceDay = days => !!(days || {})[WEEK[serviceDate().getDay()]];
 /* ── 各種資料 → { at: Date, word, sub, live } ───── */
 async function busResults(list) {
   const { area, route } = list[0];
-  const rows = await api(`v2/Bus/EstimatedTimeOfArrival/${area}/${encodeURIComponent(route)}`, {
-    $filter: [...new Set(list.map(i => i.stopUID))].map(u => `StopUID eq '${u}'`).join(' or '),
-    $select: 'StopUID,Direction,RouteName,SubRouteName,EstimateTime,StopStatus,NextBusTime,DataTime',
-  });
+  const rows = await etaRows(area, [...new Set(list.map(i => i.stopUID))]);
   const now = Date.now(), out = {};
   for (const it of list) {
     let m = rows.filter(r => r.StopUID === it.stopUID && r.RouteName && r.RouteName.Zh_tw === route && (!it.only || (r.SubRouteName && r.SubRouteName.Zh_tw === it.only)));
@@ -239,10 +267,7 @@ async function bikeResults(list) {
 async function stopResult(it) {
   const now = Date.now(), per = {};
   for (const g of it.groups) {
-    const rows = await api(`v2/Bus/EstimatedTimeOfArrival/${g.area}`, {
-      $filter: g.uids.map(u => `StopUID eq '${u}'`).join(' or '),
-      $select: 'StopUID,RouteName,SubRouteName,EstimateTime,StopStatus,DataTime',
-    });
+    const rows = await etaRows(g.area, g.uids);
     for (const r of rows) {
       const route = (r.RouteName && r.RouteName.Zh_tw) || '', sub = (r.SubRouteName && r.SubRouteName.Zh_tw) || '';
       const name = sub && sub.startsWith(route) && sub.length - route.length <= 2 ? sub : route;
@@ -262,6 +287,13 @@ async function loadResults(list) {
   const out = {}, jobs = [];
   const group = (arr, key) => { const g = {}; for (const it of arr) (g[key(it)] = g[key(it)] || []).push(it); return Object.values(g); };
   const run = async (arr, fn) => { try { Object.assign(out, await fn(arr)); } catch (e) { for (const it of arr) out[it.id] = fallback(it.id, String(e.message || e).slice(0, 16)); } };
+  // 先把同一區所有站牌一次查好（放進共用快取），下面各項目再從快取拿
+  const need = {};
+  for (const it of list) {
+    if (it.type === 'bus') (need[it.area] = need[it.area] || new Set()).add(it.stopUID);
+    if (it.type === 'stop') for (const g of it.groups) for (const u of g.uids) (need[g.area] = need[g.area] || new Set()).add(u);
+  }
+  for (const [area, set] of Object.entries(need)) { try { await etaRows(area, [...set]); } catch (e) { } }
   for (const g of group(list.filter(i => i.type === 'bus'), i => i.area + '|' + i.route)) jobs.push(run(g, busResults));
   for (const g of group(list.filter(i => i.type === 'metro'), i => i.sys)) jobs.push(run(g, metroResults));
   for (const it of list.filter(i => i.type === 'tra')) jobs.push(run([it], async a => ({ [a[0].id]: await traResult(a[0]) })));
@@ -293,14 +325,14 @@ function buildWidget(tabName, list, res, err) {
   w.backgroundColor = C.bg;
   w.setPadding(compact ? 12 : 14, 14, compact ? 10 : 12, 14);
   w.url = WEB_URL;
-  w.refreshAfterDate = new Date(Date.now() + 5 * 60e3);
+  w.refreshAfterDate = new Date(Date.now() + 10 * 60e3);   // 省 TDX 額度：最快 10 分鐘更新一次
 
   const head = w.addStack(); head.centerAlignContent();
   const h1 = head.addText('下一班'); h1.font = new Font('Georgia-Bold', compact ? 14 : 16); h1.textColor = C.text;
   head.addSpacer(6);
   const tn = head.addText(tabName || ''); tn.font = Font.semiboldSystemFont(compact ? 11 : 12); tn.textColor = C.accent;
   head.addSpacer();
-  const up = head.addText(hhmm(new Date())); up.font = Font.systemFont(10); up.textColor = C.muted;
+  const up = head.addText(`${hhmm(new Date())}・v${VERSION}`); up.font = Font.systemFont(10); up.textColor = C.muted;
   w.addSpacer(compact ? 4 : 6);
 
   if (err) {
@@ -444,16 +476,22 @@ const CITY_BOX = {
 };
 async function nearbyItems(max) {
   Location.setAccuracyToHundredMeters();
-  const p = await Location.current();
+  let p; try { p = await Location.current(); } catch (e) { const x = new Error('抓不到位置'); x.loc = true; throw x; }
   const me = [p.latitude, p.longitude];
-  const clusters = await cached(`near.${me[0].toFixed(3)}.${me[1].toFixed(3)}`, 3, async () => {
+  // 150 公尺內查過的就直接用，不再查站牌（省額度）
+  const idxFile = fm.joinPath(cacheDir, 'nearidx.json');
+  let idx = []; try { idx = JSON.parse(fm.readString(idxFile)); } catch (e) { }
+  idx = idx.filter(x => Date.now() - x.t < 3 * 864e5);
+  const hit = idx.find(x => distM(x.c, me) < 150);
+  const key = hit ? hit.key : `near.${me[0].toFixed(4)}.${me[1].toFixed(4)}`;
+  const clusters = await cached(key, 3, async () => {
     const areas = Object.entries(CITY_BOX).filter(([, b]) => me[0] >= b[0] && me[0] <= b[1] && me[1] >= b[2] && me[1] <= b[3]).map(([c]) => 'City/' + c);
     areas.push('InterCity');
     let all = [];
     for (const radius of [400, 900]) {
       const lists = await Promise.all(areas.map(a => api(`v2/Bus/Station/${a}`, {
         $spatialFilter: `nearby(${me[0]},${me[1]},${radius})`, $select: 'StationUID,StationName,StationPosition,Bearing,Stops',
-      }).then(rows => rows.map(s => ({ area: a, s })), () => [])));
+      }).then(rows => rows.map(s => ({ area: a, s })))));   // 查詢失敗就整個丟錯，不要把「沒有站牌」存起來
       all = all.concat(...lists);
       if (all.some(x => (x.s.Stops || []).length)) break;
     }
@@ -471,6 +509,7 @@ async function nearbyItems(max) {
     }
     return out;
   });
+  if (!hit) { idx.push({ c: me, key, t: Date.now() }); try { fm.writeString(idxFile, JSON.stringify(idx.slice(-50))); } catch (e) { } }
   return clusters.map((c, i) => ({ id: 'n:' + c.groups.map(g => g.uids.join(',')).join('|'), type: 'stop', groups: c.groups, stationName: c.name,
     toward: (c.bearing ? c.bearing + '・' : '') + c.routes.join('、'), near: { dist: distM(me, c.pos) } }))
     .sort((a, b) => a.near.dist - b.near.dist).slice(0, max);
@@ -490,7 +529,9 @@ async function makeWidget(famOverride) {
       const list = await nearbyItems(max);
       if (!list.length) return buildWidget('📍 附近', [], {}, '附近 900 公尺內找不到公車站牌。');
       return buildWidget('📍 附近', list, await loadResults(list), '');
-    } catch (e) { return buildWidget('📍 附近', [], {}, '抓不到位置：請在 iPhone 設定 → Scriptable → 位置，選「使用 App 期間」或「永遠」。'); }
+    } catch (e) {
+      if (!e.loc) return buildWidget('📍 附近', [], {}, '找附近站牌時被 TDX 擋了（額度用完），等幾分鐘會自己更新。');
+      return buildWidget('📍 附近', [], {}, '抓不到位置：請在 iPhone 設定 → Scriptable → 位置，選「使用 App 期間」或「永遠」。'); }
   }
   if (!data.tabs.length) return buildWidget('', [], {}, '在 Scriptable 執行一次這個腳本，設定金鑰並匯入清單。');
   let tab = data.tabs.find(t => t.name === want);
@@ -503,7 +544,7 @@ async function makeWidget(famOverride) {
 }
 
 if (config.runsInWidget) {
-  await sleep(Math.floor(Math.random() * 1500));   // 好幾個小工具同時更新時，錯開起跑
+  await sleep(Math.floor(Math.random() * 2000));   // 好幾個小工具同時更新時，錯開起跑
   Script.setWidget(await makeWidget());
 } else {
   await setup();

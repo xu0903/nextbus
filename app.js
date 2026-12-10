@@ -1,7 +1,15 @@
 'use strict';
 /* 版本：每次更新都要改 VERSION、在 CHANGELOG 最前面加一筆，並同步 index.html 的 ?v= 和小工具的 VERSION */
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const CHANGELOG = [
+  { v: '1.3.0', date: '2026-12-10', notes: [
+    '找到「TDX 太忙」的真正原因：免費金鑰每分鐘只能查 5 次，而且網頁和小工具共用這個額度',
+    '同一區的公車站牌合併成一次查詢，查詢次數少很多',
+    '網頁最快每 1 分鐘更新；15 分鐘沒碰就暫停自動更新，點一下畫面就繼續',
+    '小工具：所有小工具加起來每分鐘最多查 3 次，2 分鐘內查過的資料彼此共用；最快 10 分鐘更新一次',
+    '小工具：右上角會顯示版本號；查不到時顯示上次的時刻並標「幾點查的」',
+    '設定裡可以看到這台裝置本月查了幾次',
+  ] },
   { v: '1.2.0', date: '2026-12-09', notes: [
     '小工具：好幾個小工具同時更新時會彼此錯開查詢，比較不會被 TDX 擋',
     '小工具：真的查不到時，先顯示上一次查到的時刻並標「幾點的資料」，不再直接顯示查詢失敗',
@@ -80,7 +88,8 @@ try {
   }
 } catch { }
 
-let cfg = Object.assign({ clientId: '', clientSecret: '', refresh: 30, autoTab: true, nearby: true, start: 'nearby' }, store.get('cfg', {}));
+let cfg = Object.assign({ clientId: '', clientSecret: '', refresh: 60, autoTab: true, nearby: true, start: 'nearby' }, store.get('cfg', {}));
+if (Number(cfg.refresh) && Number(cfg.refresh) < 60) cfg.refresh = 60;   // 1.3.0：免費金鑰每分鐘只能查 5 次，最快 1 分鐘更新一次
 const NEAR = '__near';   // 「附近」分頁（依 GPS 自動找最近的站牌）
 const nearOn = () => cfg.nearby !== false;
 const tabList = () => (nearOn() ? [{ id: NEAR, name: '📍 附近' }] : []).concat(tabs);
@@ -140,26 +149,40 @@ async function getTokenOnce(force) {
 }
 
 // path 以 v2/ 或 v3/ 開頭
-// TDX 每秒能查的次數有限：同時最多 2 個查詢，每個間隔 250 毫秒；被擋（429）就等一下重試
-let active = 0, lastCall = 0;
-const waiters = [];
+// TDX 免費會員：每把金鑰每分鐘最多 5 次查詢（手機小工具也共用同一把金鑰），每月點數也有限。
+// 這裡自己控制：每分鐘最多 PER_MIN 次（同一個瀏覽器的所有分頁一起算），超過就排隊等。
+const PER_MIN = store.get('perMin', 2);   // 測試時可以調高
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-async function slot() {
-  while (active >= 2) await new Promise(r => waiters.push(r));
-  active++;
-  const wait = lastCall + 250 - Date.now(); lastCall = Math.max(Date.now(), lastCall + 250);
-  if (wait > 0) await sleep(wait);
+let chain = Promise.resolve();
+function api(path, params = {}) {
+  const run = chain.then(() => apiNow(path, params));
+  chain = run.catch(() => { });
+  return run;
 }
-function release() { active--; const w = waiters.shift(); if (w) w(); }
-async function api(path, params = {}) {
-  await slot();
-  try { return await apiNow(path, params); } finally { release(); }
+let waitingSlot = 0;
+async function takeSlot() {
+  for (;;) {
+    const c = store.get('calls', { t: [], block: 0 }), now = Date.now();
+    c.t = (c.t || []).filter(x => now - x < 60e3);
+    let wait = 0;
+    if (c.block > now) wait = c.block - now;
+    else if (c.t.length >= PER_MIN) wait = c.t[0] + 60e3 - now + 200;
+    if (wait <= 0) {
+      c.t.push(now); store.set('calls', c); waitingSlot = 0;
+      const u = store.get('usage', {}), m = new Date().toISOString().slice(0, 7);
+      store.set('usage', u.m === m ? { m, n: u.n + 1 } : { m, n: 1 });
+      return;
+    }
+    waitingSlot = now + wait; renderSynced();
+    await sleep(Math.min(wait, 5000));
+  }
 }
 async function apiNow(path, params) {
   const q = Object.entries({ ...params, $format: 'JSON' }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
   const url = `${API}/${path}?${q}`;
   let refreshed = false;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (hasKey()) await takeSlot();
     const token = await getToken(refreshed);
     let r;
     try {
@@ -168,8 +191,9 @@ async function apiNow(path, params) {
     if (r.status === 401 && token && !refreshed) { refreshed = true; continue; }
     if (r.status === 429) {
       if (!hasKey()) throw new ApiError('今天的免金鑰查詢次數（20 次）用完了，請到「設定」填 TDX 金鑰', 429);
-      if (attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
-      throw new ApiError('TDX 說查詢太頻繁，稍後會自動再試', 429);
+      const c = store.get('calls', { t: [], block: 0 }); c.block = Date.now() + 60e3; store.set('calls', c);   // 被擋：所有查詢停 1 分鐘
+      if (attempt < 1) continue;
+      throw new ApiError('TDX 說查詢太頻繁（免費金鑰每分鐘 5 次），稍後會自動再試', 429);
     }
     if (!r.ok) {
       let m = ''; try { m = (await r.json()).Message || ''; } catch { }
@@ -291,7 +315,14 @@ async function refresh(manual) {
   const jobs = [];
   const group = (list, key) => { const g = {}; for (const it of list) (g[key(it)] ||= []).push(it); return Object.values(g); };
 
-  // 公車：同一條路線的站牌合併成一次查詢
+  // 公車：同一區的所有站牌先合併成一次查詢，下面各項目直接用
+  pre = {};
+  const need = {};
+  for (const it of targets) {
+    if (it.type === 'bus') (need[it.area] ||= new Set()).add(it.stopUID);
+    if (it.type === 'stop') for (const g of it.groups) for (const u of g.uids) (need[g.area] ||= new Set()).add(u);
+  }
+  for (const [area, set] of Object.entries(need)) { try { pre[area] = await etaByStops(area, [...set]); } catch (e) { } }
   for (const list of group(targets.filter(i => i.type === 'bus'), i => i.area + '|' + i.route)) jobs.push(guard(list, refreshBus));
   for (const list of group(targets.filter(i => i.type === 'metro'), i => i.sys)) jobs.push(guard(list, list[0].sys === 'TMRT' ? refreshTmrt : refreshMetro));
   for (const it of targets.filter(i => i.type === 'tra')) jobs.push(guard([it], refreshTra));
@@ -315,13 +346,11 @@ async function guard(list, fn) {
   }
 }
 
+let pre = {};   // 這一輪已經查好的公車到站資料（依區）
 async function refreshBus(list) {
   const { area, route } = list[0];
   const uids = [...new Set(list.map(i => i.stopUID))];
-  const rows = await api(`v2/Bus/EstimatedTimeOfArrival/${area}/${encodeURIComponent(route)}`, {
-    $filter: uids.map(u => `StopUID eq '${u}'`).join(' or '),
-    $select: 'StopUID,Direction,RouteName,SubRouteName,EstimateTime,StopStatus,NextBusTime,IsLastBus,DataTime',
-  });
+  const rows = pre[area] || await etaByStops(area, uids);
   const now = Date.now();
   for (const it of list) {
     let m = rows.filter(r => r.StopUID === it.stopUID && r.RouteName?.Zh_tw === route && (!it.only || r.SubRouteName?.Zh_tw === it.only));
@@ -437,7 +466,7 @@ async function refreshBike(list) {
 }
 
 // 站牌：一次查所有經過的路線
-async function refreshStop([it]) { results[it.id] = await stopResult(it.groups); }
+async function refreshStop([it]) { results[it.id] = await stopResult(it.groups, it.groups.every(g => pre[g.area]) ? pre : null); }
 async function stopResult(groups, prefetched) {
   const now = Date.now(), per = {};
   for (const g of groups) {
@@ -467,7 +496,7 @@ async function etaByStops(area, uids) {
   for (let i = 0; i < uids.length; i += 40) {
     out.push(...await api(`v2/Bus/EstimatedTimeOfArrival/${area}`, {
       $filter: uids.slice(i, i + 40).map(u => `StopUID eq '${u}'`).join(' or '),
-      $select: 'StopUID,RouteName,SubRouteName,EstimateTime,StopStatus,NextBusTime,DataTime',
+      $select: 'StopUID,Direction,RouteName,SubRouteName,EstimateTime,StopStatus,NextBusTime,IsLastBus,DataTime',
     }));
   }
   return out;
@@ -502,7 +531,7 @@ async function nearbyStations(me) {
     for (const radius of [400, 900]) {
       const lists = await Promise.all(areas.map(a => api(`v2/Bus/Station/${a}`, {
         $spatialFilter: `nearby(${me[0]},${me[1]},${radius})`, $select: 'StationUID,StationName,StationPosition,Bearing,Stops',
-      }).then(rows => rows.map(s => ({ area: a, s })), () => [])));
+      }).then(rows => rows.map(s => ({ area: a, s })))));   // 查詢失敗就整個丟錯，不要把「沒有站牌」存起來
       all.push(...lists.flat());
       if (all.some(x => (x.s.Stops || []).length)) break;
     }
@@ -698,13 +727,19 @@ function render() {
   renderSynced();
 }
 
+// 15 分鐘沒動就暫停自動更新（例如電腦上一直開著），省 TDX 額度
+let lastInput = Date.now();
+for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart']) addEventListener(ev, () => { const was = idle(); lastInput = Date.now(); if (was) refresh(); }, { passive: true });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) lastInput = Date.now(); });
+function idle() { return Date.now() - lastInput > 15 * 60e3; }
 function renderSynced() {
   const el = $('#synced');
+  if (waitingSlot > Date.now() && syncing) { el.className = 'synced'; el.textContent = `等 TDX 額度…（${Math.ceil((waitingSlot - Date.now()) / 1000)} 秒）`; return; }
   if (lastError) { el.textContent = '⚠ ' + lastError; el.title = lastError; el.className = 'synced err'; return; }
   el.className = 'synced'; el.title = '';
   if (!lastSync) { el.textContent = syncing ? '更新中…' : ''; return; }
   const s = Math.round((Date.now() - lastSync) / 1000);
-  el.textContent = `更新於 ${hhmm(new Date(lastSync))}（${s < 5 ? '剛剛' : s < 60 ? s + ' 秒前' : Math.floor(s / 60) + ' 分前'}）`;
+  el.textContent = `更新於 ${hhmm(new Date(lastSync))}（${s < 5 ? '剛剛' : s < 60 ? s + ' 秒前' : Math.floor(s / 60) + ' 分前'}）${idle() && Number(cfg.refresh) ? '・已暫停自動更新，點一下畫面繼續' : ''}`;
 }
 
 function tick() {
@@ -724,7 +759,7 @@ function tick() {
   }
   renderSynced();
   const every = Number(cfg.refresh) * 1000;
-  if (every && hasKey() && !document.hidden && !syncing && (items.length || curTab === NEAR) && Date.now() - lastAttempt >= every) refresh();
+  if (every && hasKey() && !document.hidden && !syncing && !idle() && (items.length || curTab === NEAR) && Date.now() - lastAttempt >= every) refresh();
 }
 
 function showBanner(html, isHtml) {
@@ -1059,6 +1094,7 @@ $('#addOk').onclick = async () => {
 /* ── 設定 ─────────────────────────── */
 const setMsg = (m, err) => { const el = $('#setMsg'); el.textContent = m || ''; el.classList.toggle('err', !!err); };
 function openSettings() {
+  { const u = store.get('usage', {}); $('#cfgUsage').textContent = `這台裝置本月查了 ${u.m === new Date().toISOString().slice(0, 7) ? u.n : 0} 次`; }
   $('#cfgId').value = cfg.clientId; $('#cfgSecret').value = cfg.clientSecret;
   $('#cfgRefresh').value = String(cfg.refresh);
   $('#cfgStart').value = cfg.start || 'nearby';
@@ -1262,7 +1298,7 @@ function checkVersion() {
   if (!seen && FRESH_INSTALL) return;   // 全新安裝不用跳通知
   showNews(seen);
 }
-$('#cfgVer').innerHTML = `版本 v${VERSION}・<a href="#" id="cfgNews">更新紀錄</a>`;
+$('#cfgVer').innerHTML = `版本 v${VERSION}・<a href="#" id="cfgNews">更新紀錄</a>・<span id="cfgUsage"></span>`;
 $('#cfgNews').onclick = e => { e.preventDefault(); $('#dlgSettings').close(); showNews(null); };
 
 /* ── 開始 ─────────────────────────── */
